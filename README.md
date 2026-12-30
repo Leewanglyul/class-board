@@ -36,3 +36,7 @@ python test_server.py
 git tag v0.1.1
 git push origin v0.1.1
 ```
+
+## 라이선스
+
+[MIT](LICENSE). 저작권 표시와 라이선스 문구를 남기면 자유롭게 쓰고 고치고 나눌 수 있습니다.
