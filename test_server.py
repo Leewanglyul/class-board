@@ -1,6 +1,8 @@
 """임시 폴더와 임시 포트에서 서버를 시험한다. 실제 수업 자료는 건드리지 않는다."""
 import http.client
 import json
+import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -28,6 +30,8 @@ class SharedBoard(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def stop(self):
+        self.server.door.shutdown()
+        self.server.door.server_close()
         self.server.shutdown()
         self.server.server_close()
         self.server.RequestHandlerClass.board.db.close()
@@ -36,8 +40,8 @@ class SharedBoard(unittest.TestCase):
         self.stop()
         self.dir.cleanup()
 
-    def call(self, path, body=None, token="", **headers):
-        c = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=20)
+    def call(self, path, body=None, token="", door=False, **headers):
+        c = http.client.HTTPConnection("127.0.0.1", (self.server.door if door else self.server).server_address[1], timeout=20)
         headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token, **headers}
         c.request("POST" if body is not None else "GET", "/api/" + path, json.dumps(body) if body is not None else None, headers)
         r = c.getresponse()
@@ -56,8 +60,8 @@ class SharedBoard(unittest.TestCase):
     def state(self, token):
         return self.ok("state", token=token)
 
-    def join(self, g, nick):
-        return self.ok("join", dict(code=self.code.lower(), g=g, nick=nick))["token"]
+    def join(self, g, nick, pin="1234"):
+        return self.ok("join", dict(code=self.code.lower(), g=g, nick=nick, pin=pin))["token"]
 
     def card(self, token, cid):
         return next(c for c in self.state(token)["cards"] if c["id"] == cid)
@@ -186,6 +190,134 @@ class SharedBoard(unittest.TestCase):
         self.assertEqual(len(self.stored()), 5)
         self.ok("clear", {}, self.t)
         self.assertEqual(self.stored(), [])
+
+    def test_nickname_belongs_to_one_student(self):
+        entry = dict(code=self.code, g=1, nick="구름")
+        for pin in ("9999", "12", "abcd", None, 1234):
+            self.assertIn(self.call("join", dict(entry, pin=pin))[0], (400, 403))
+        again = self.join(1, "구름")  # 본인은 다른 기기에서도 들어온다.
+        self.assertEqual(self.state(again)["nick"], "구름")
+        self.join(2, "구름", "5678")  # 다른 모둠의 같은 별명은 다른 학생이다.
+        self.assertEqual(len(self.state(self.t)["students"]), 3)
+        self.assertNotIn("students", self.state(self.s1))
+        for _ in range(10):
+            self.call("join", dict(entry, pin="0000"))
+        self.no(429, "join", dict(entry, pin="1234"))
+
+    def test_personal_feedback_is_private(self):
+        mate = self.join(1, "번개")
+        sid = {s["nick"]: s["id"] for s in self.state(self.t)["students"]}
+        self.no(403, "sfb", dict(sid=sid["구름"], text="x"), mate)
+        self.no(400, "sfb", dict(sid=sid["구름"], text=" "), self.t)
+        self.ok("sfb", dict(sid=sid["구름"], text="자료를 꼼꼼히 찾았어요"), self.t)
+        self.assertEqual([f["t"] for f in self.state(self.s1)["fb"]], ["자료를 꼼꼼히 찾았어요"])
+        self.assertNotIn("꼼꼼히", json.dumps(self.state(mate), ensure_ascii=False))
+        self.ok("unsfb", dict(sid=sid["구름"], fid=self.state(self.s1)["fb"][0]["id"]), self.t)
+        self.assertEqual(self.state(self.s1)["fb"], [])
+
+    def test_reset_pin_and_remove_student(self):
+        sid = next(s["id"] for s in self.state(self.t)["students"] if s["nick"] == "구름")
+        self.ok("sfb", dict(sid=sid, text="기록"), self.t)
+        self.ok("pin", dict(sid=sid), self.t)
+        self.no(401, "state", token=self.s1)
+        back = self.join(1, "구름", "7777")
+        self.assertEqual(len(self.state(back)["fb"]), 1)
+        self.no(403, "join", dict(code=self.code, g=1, nick="구름", pin="1234"))
+        self.ok("kick", dict(sid=sid), self.t)
+        self.no(401, "state", token=back)
+        self.no(404, "sfb", dict(sid=sid, text="x"), self.t)
+        self.assertEqual(len(self.state(self.t)["cards"]), 15)
+
+    def test_data_from_older_version(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as old:
+            db = sqlite3.connect(Path(old) / "board.sqlite")
+            db.execute("CREATE TABLE sessions(token TEXT PRIMARY KEY, role TEXT NOT NULL, g INTEGER NOT NULL, nick TEXT NOT NULL)")
+            db.executemany("INSERT INTO sessions VALUES(?,?,?,?)", [("a", "teacher", 0, ""), ("b", "student", 1, "구름")])
+            db.commit()
+            db.close()
+            for _ in range(2):  # 다시 켜도 같은 결과여야 한다.
+                board = app.Board(Path(old))
+                self.assertEqual(board.db.execute("SELECT role,sid FROM sessions").fetchall(), [("teacher", 0)])
+                board.db.close()
+
+    def web(self, path, body=None, token="", ip="203.0.113.1"):
+        return self.call(path, body, token, True, **{"CF-Connecting-IP": ip})
+
+    def test_online_door(self):
+        entry = dict(code=self.code, g=1, nick="온라인", pin="2468")
+        self.assertFalse(self.web("info")[1]["ready"])  # 평소에는 닫혀 있다.
+        self.assertEqual((self.web("join", entry)[0], self.web("state", token=self.s1)[0]), (503, 503))
+        self.no(400, "url", dict(url="http://a.example.com"), self.t)
+        self.ok("url", dict(url="https://board.example.com/"), self.t)
+        for action, body in (("online", dict(hours=1)), ("offline", {}), ("url", dict(url=""))):
+            self.no(403, action, body, self.s1)
+        self.no(400, "online", dict(hours=99), self.t)
+        self.ok("online", dict(hours=1), self.t)
+        self.assertEqual(self.state(self.t)["online"]["url"], "https://board.example.com")
+        status, data = self.web("join", entry)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.web("state", token=data["token"])[0], 200)
+        # 교사 기능은 비밀번호나 교사 토큰이 있어도 온라인에서 쓸 수 없다.
+        self.assertEqual(self.web("login", dict(password=PASSWORD))[0], 403)
+        self.assertEqual(self.web("setup", dict(title="x", groups=1, password=PASSWORD))[0], 403)
+        self.assertEqual(self.web("state", token=self.t)[0], 401)
+        self.assertEqual(self.web("clear", {}, self.t)[0], 401)
+        self.ok("offline", {}, self.t)
+        self.assertEqual(self.web("state", token=data["token"])[0], 503)
+        self.ok("state", token=data["token"])  # 교실 네트워크 입구는 그대로 쓴다.
+
+    def test_online_attempts_do_not_lock_others(self):
+        self.ok("url", dict(url="https://board.example.com"), self.t)
+        self.ok("online", dict(hours=1), self.t)
+        for _ in range(30):
+            self.assertEqual(self.web("join", dict(code="WRONG1", g=1, nick="x", pin="1111"))[0], 403)
+        good = dict(code=self.code, g=1, nick="다른곳", pin="1111")
+        self.assertEqual(self.web("join", good)[0], 429)
+        self.assertEqual(self.web("join", good, ip="203.0.113.2")[0], 200)
+        self.ok("login", dict(password=PASSWORD))
+
+    def test_temporary_tunnel(self):
+        online = self.server.RequestHandlerClass.board.online
+        fake = "import sys,time;print('INF api.trycloudflare.com https://api.trycloudflare.com',file=sys.stderr);print('INF |  https://rain-map-test.trycloudflare.com  |',file=sys.stderr,flush=True);time.sleep(60)"
+        online.program = lambda: "fake"
+        online.command = lambda: [sys.executable, "-c", fake]
+        self.ok("online", dict(hours=1), self.t)
+        for _ in range(100):
+            if online.url:
+                break
+            time.sleep(0.05)
+        self.assertEqual(online.url, "https://rain-map-test.trycloudflare.com")
+        process = online.process
+        self.ok("offline", {}, self.t)
+        process.wait(10)
+        process.stderr.close()
+        self.assertEqual((online.url, online.is_open()), ("", False))
+        online.program = lambda: None
+        self.no(409, "online", dict(hours=1), self.t)
+
+    def test_blocked_or_broken_tunnel_is_closed(self):
+        online = self.server.RequestHandlerClass.board.online
+        online.program = lambda: "fake"
+        for line, want in (("failed to request quick Tunnel: timeout", "trycloudflare.com"), ("https://a-b.trycloudflare.com", "끊겨서")):
+            online.command = lambda: [sys.executable, "-c", f"import sys;print({line!r},file=sys.stderr)"]
+            self.ok("online", dict(hours=1), self.t)
+            for _ in range(200):
+                if not online.is_open():
+                    break
+                time.sleep(0.05)
+            now = self.state(self.t)["online"]
+            self.assertEqual((now["open"], now["url"]), (False, ""))
+            self.assertIn(want, now["note"])
+            self.assertEqual(self.web("state", token=self.s1)[0], 503)
+
+    def test_online_closes_by_itself(self):
+        online = self.server.RequestHandlerClass.board.online
+        self.ok("url", dict(url="https://board.example.com"), self.t)
+        self.ok("online", dict(hours=1), self.t)
+        online.until = time.time() - 1
+        self.assertEqual(self.web("state", token=self.s1)[0], 503)
+        online.expire()
+        self.assertFalse(self.state(self.t)["online"]["open"])
 
     def test_old_finished_card_counts_as_passed(self):
         db = self.server.RequestHandlerClass.board.db

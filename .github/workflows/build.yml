@@ -36,7 +36,7 @@ jobs:
           New-Item -ItemType Directory out | Out-Null
           Compress-Archive dist/ClassBoard.exe, 사용안내.md, LICENSE out/ClassBoard-windows-x64.zip
           $h = (Get-FileHash out/ClassBoard-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
-          "$h  ClassBoard-windows-x64.zip" | Set-Content out/SHA256SUMS.txt
+          "$h  ClassBoard-windows-x64.zip`n" | Set-Content out/SHA256SUMS.txt -NoNewline
       - uses: actions/upload-artifact@v7
         with:
           name: ClassBoard

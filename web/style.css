@@ -88,3 +88,9 @@ section>.add,section>h2+p+.row{margin-top:12px}section>h2+p{margin-top:8px}
 .tag.ok{background:var(--sun);color:#141a35}.tag.redo{background:var(--hotbg);color:var(--hot)}
 .dlg>.tag{justify-self:start;margin:0}
 .file{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}.file>span{flex:1 1 180px}
+[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.stu b{font-size:19px}.mail{margin-bottom:18px}.mail .card:last-child{margin-bottom:0}
+.net{display:grid;gap:10px}.net h2,.net .addr{margin:0}.net.on{background:var(--sun);color:#141a35}.net.on .meta{color:#141a35}
+.when{display:flex;gap:8px;align-items:center;white-space:nowrap}.when select{margin:0}
+summary{cursor:pointer;min-height:44px;display:flex;align-items:center;font-weight:500}
+summary::before{content:'▸';margin-right:8px}details[open]>summary::before{content:'▾'}
