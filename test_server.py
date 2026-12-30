@@ -6,7 +6,10 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import quote
 
+import server as app
 from server import make_server
 
 PASSWORD = "test-only-password"
@@ -70,15 +73,128 @@ class SharedBoard(unittest.TestCase):
         self.ok("add", dict(t="몰래", g=2), self.s1)
         self.assertEqual(len(self.state(self.s2)["cards"]), 5)
 
-    def test_only_teacher_completes(self):
+    def test_review_result(self):
         cid = self.state(self.s1)["cards"][0]["id"]
-        self.no(403, "move", {"id": cid, "from": 0, "st": 3}, self.s1)
+        for token in (self.s1, self.t):
+            self.no(403, "move", {"id": cid, "from": 0, "st": 3}, token)
+        self.no(409, "review", dict(id=cid, res="ok"), self.t)
         self.ok("move", {"id": cid, "from": 0, "st": 2}, self.s1)
-        self.ok("move", {"id": cid, "from": 2, "st": 3}, self.t)
+        self.no(403, "review", dict(id=cid, res="ok"), self.s1)
+        self.no(400, "review", dict(id=cid, res="redo"), self.t)
+        self.ok("review", dict(id=cid, res="redo", text="출처를 적어 주세요"), self.t)
+        c = self.card(self.s1, cid)
+        self.assertEqual((c["st"], c["res"], c["fb"]), (3, "redo", ["출처를 적어 주세요"]))
+        # 보완 필요인 카드는 학생이 고치고 다시 요청할 수 있다.
+        self.ok("move", {"id": cid, "from": 3, "st": 1}, self.s1)
+        self.ok("save", dict(id=cid, fields=dict(link="https://example.com/b"), base=c), self.s1)
+        self.ok("move", {"id": cid, "from": 1, "st": 2}, self.s1)
+        self.assertEqual(self.card(self.t, cid)["res"], "redo")
+        self.ok("review", dict(id=cid, res="ok"), self.t)
+        self.assertEqual(self.card(self.s1, cid)["res"], "ok")
         self.no(403, "move", {"id": cid, "from": 3, "st": 0}, self.s1)
         self.no(403, "save", dict(id=cid, fields=dict(t="x"), base={}), self.s1)
-        for action in ("all", "code", "clear", "req", "drop", "fb"):
+        for action in ("all", "code", "clear", "req", "drop", "fb", "review"):
             self.no(403, action, dict(id=cid, t="x", text="x"), self.s1)
+
+    def test_student_edits_only_before_request(self):
+        c = self.state(self.s1)["cards"][0]
+        cid, save = c["id"], dict(id=c["id"], fields=dict(link="https://example.com/c"), base=c)
+        self.ok("move", {"id": cid, "from": 0, "st": 2}, self.s1)
+        for action, body in (("save", save), ("del", dict(id=cid)), ("ask", dict(id=cid))):
+            self.no(403, action, body, self.s1)
+        self.ok("move", {"id": cid, "from": 2, "st": 1}, self.s1)  # 요청 취소
+        self.no(409, "review", dict(id=cid, res="ok"), self.t)  # 교사가 보던 중 회수된 경우
+        self.ok("save", save, self.s1)
+        self.ok("move", {"id": cid, "from": 1, "st": 2}, self.s1)
+        self.ok("review", dict(id=cid, res="redo", text="보완"), self.t)
+        self.no(403, "save", save, self.s1)
+        self.no(403, "move", {"id": cid, "from": 3, "st": 2}, self.s1)  # 고치지 않고 다시 요청
+        self.ok("move", {"id": cid, "from": 3, "st": 1}, self.s1)
+
+    def test_change_after_pass_needs_teacher(self):
+        cid = self.state(self.s1)["cards"][0]["id"]
+        self.no(409, "again", dict(id=cid, text="x"), self.s1)
+        self.ok("move", {"id": cid, "from": 0, "st": 2}, self.s1)
+        self.ok("review", dict(id=cid, res="ok"), self.t)
+        self.no(403, "move", {"id": cid, "from": 3, "st": 1}, self.s1)
+        self.no(404, "again", dict(id=cid, text="x"), self.s2)
+        self.ok("again", dict(id=cid, text="링크가 틀렸어요"), self.s1)
+        self.no(403, "reopen", dict(id=cid, ok=True), self.s1)
+        self.ok("again", dict(id=cid, text=""), self.s1)  # 수정 요청 취소
+        self.no(409, "reopen", dict(id=cid, ok=True), self.t)
+        self.ok("again", dict(id=cid, text="링크가 틀렸어요"), self.s1)
+        self.ok("reopen", dict(id=cid, ok=False), self.t)
+        self.assertEqual((self.card(self.s1, cid)["st"], self.card(self.s1, cid)["res"]), (3, "ok"))
+        self.ok("again", dict(id=cid, text="링크가 틀렸어요"), self.s1)
+        self.ok("reopen", dict(id=cid, ok=True), self.t)
+        c = self.card(self.s1, cid)
+        self.assertEqual((c["st"], c["res"], c["again"]), (1, "", ""))
+        self.ok("move", {"id": cid, "from": 1, "st": 2}, self.s1)
+
+    def send_file(self, token, cid, name, data):
+        c = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=20)
+        c.request("POST", "/api/upload", data, {"Authorization": "Bearer " + token, "X-Card": str(cid), "X-File-Name": quote(name)})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        return r.status
+
+    def get_file(self, token, fid):
+        c = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=20)
+        c.request("GET", "/api/file?id=" + fid, headers={"Authorization": "Bearer " + token})
+        r = c.getresponse()
+        out = r.status, r.read(), r.headers
+        c.close()
+        return out
+
+    def stored(self):
+        return sorted(p.name for p in (Path(self.dir.name) / "files").iterdir())
+
+    def test_files(self):
+        cid, pdf = self.state(self.s1)["cards"][0]["id"], b"%PDF-1.7 " + b"x" * 200000
+        self.assertEqual(self.send_file(self.s1, cid, "../우리 보고서.pdf", pdf), 200)
+        f = self.card(self.s1, cid)["files"][0]
+        self.assertEqual((f["name"], f["size"], f["by"]), ("_우리 보고서.pdf", len(pdf), "구름"))
+        status, data, headers = self.get_file(self.t, f["id"])
+        self.assertEqual((status, data), (200, pdf))
+        self.assertTrue(headers["Content-Disposition"].startswith("attachment"))
+        self.assertEqual(self.get_file(self.s2, f["id"])[0], 404)
+        self.assertEqual(self.get_file("wrong", f["id"])[0], 401)
+        self.assertEqual(self.get_file(self.t, "../board.sqlite")[0], 404)
+        for name, data in (("a.exe", b"MZ123"), ("a.pdf", b"MZ123"), ("a.html", b"<script>"), ("a.svg", b"<svg"), ("a.txt", b"MZ\0\0")):
+            self.assertEqual(self.send_file(self.s1, cid, name, data), 400, name)
+        self.assertEqual(self.send_file(self.s2, cid, "a.pdf", pdf), 404)
+        self.assertEqual(self.send_file("wrong", cid, "a.pdf", pdf), 401)
+        self.ok("move", {"id": cid, "from": 0, "st": 2}, self.s1)  # 검토 요청 중에는 바꿀 수 없다.
+        self.assertEqual(self.send_file(self.s1, cid, "a.pdf", b"%PDF"), 403)
+        self.no(403, "unfile", dict(id=cid, file=f["id"]), self.s1)
+        self.ok("move", {"id": cid, "from": 2, "st": 1}, self.s1)
+        self.assertEqual(self.stored(), [f["id"]])
+        self.ok("unfile", dict(id=cid, file=f["id"]), self.s1)
+        self.assertEqual(self.stored(), [])
+
+    def test_file_limits_and_clear(self):
+        cid = self.state(self.s1)["cards"][0]["id"]
+        old, app.MAX_FILE = app.MAX_FILE, 1000
+        try:
+            self.assertEqual(self.send_file(self.s1, cid, "a.txt", b"x" * 1001), 413)
+        finally:
+            app.MAX_FILE = old
+        for i in range(5):
+            self.assertEqual(self.send_file(self.s1, cid, f"{i}.txt", b"hello"), 200)
+        self.assertEqual(self.send_file(self.s1, cid, "6.txt", b"hello"), 400)
+        self.assertEqual(len(self.stored()), 5)
+        self.ok("clear", {}, self.t)
+        self.assertEqual(self.stored(), [])
+
+    def test_old_finished_card_counts_as_passed(self):
+        db = self.server.RequestHandlerClass.board.db
+        cid, raw = db.execute("SELECT id,body FROM cards LIMIT 1").fetchone()
+        old = json.loads(raw)
+        del old["res"], old["again"], old["files"]
+        db.execute("UPDATE cards SET body=? WHERE id=?", (json.dumps(dict(old, st=3)), cid))
+        self.assertEqual(self.card(self.t, cid)["res"], "ok")
+        self.no(403, "move", {"id": cid, "from": 3, "st": 1}, self.s1)
 
     def test_draft_hidden_until_approved(self):
         cid = self.state(self.s1)["cards"][0]["id"]

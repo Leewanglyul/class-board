@@ -83,3 +83,8 @@ a{color:var(--link)}
 .fb{display:grid;gap:10px}
 section>.add,section>h2+p+.row{margin-top:12px}section>h2+p{margin-top:8px}
 .bad{background:#b3261e;color:#fff;border-color:#b3261e}
+.sr{background:light-dark(#e2573b,#ff8a70)}
+.tag{display:inline-block;font-size:14px;font-weight:700;border-radius:8px;padding:3px 10px;margin-block:2px 4px;background:var(--lane)}
+.tag.ok{background:var(--sun);color:#141a35}.tag.redo{background:var(--hotbg);color:var(--hot)}
+.dlg>.tag{justify-self:start;margin:0}
+.file{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}.file>span{flex:1 1 180px}

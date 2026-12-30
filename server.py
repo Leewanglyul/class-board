@@ -16,7 +16,7 @@ import time
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 FROZEN = getattr(sys, "frozen", False)  # PyInstaller로 묶은 exe인지
 # exe일 때 화면 파일은 exe 안에서 읽고, 수업 자료는 exe 옆의 data 폴더에 둔다.
@@ -34,6 +34,16 @@ DRAFTS = [
     (r"", ["끝났을 때의 모습 한 문장으로 쓰기", "가장 먼저 할 일 하나 정하기", "20분 동안 해 보기", "모둠 친구와 확인하기"]),
 ]
 MAX_CARDS = 1000
+MAX_FILE = 30 * 1024 * 1024
+MAX_FILES = 5  # 카드 한 장에 붙일 수 있는 수
+MAX_TOTAL = 3 * 1024**3
+ZIP, OLE = (b"PK\x03\x04",), (b"\xd0\xcf\x11\xe0",)
+# 허용하는 형식과 파일 첫 부분. 이름만 바꾼 실행 파일을 거른다.
+KINDS = {
+    "pdf": (b"%PDF",), "jpg": (b"\xff\xd8\xff",), "jpeg": (b"\xff\xd8\xff",), "png": (b"\x89PNG",), "gif": (b"GIF8",), "webp": (b"RIFF",),
+    "hwp": OLE, "doc": OLE, "ppt": OLE, "xls": OLE, "hwpx": ZIP, "docx": ZIP, "pptx": ZIP, "xlsx": ZIP,
+    "mp3": (b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"), "heic": None, "mp4": None, "mov": None, "m4a": None, "txt": "text", "csv": "text",
+}
 
 
 class Refuse(Exception):
@@ -67,6 +77,42 @@ def digest(token):
 
 def hash_password(password, salt):
     return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=1).hex()
+
+
+def check_file(name, head):
+    kind = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if kind not in KINDS:
+        raise Refuse(400, "올릴 수 없는 형식이에요. 사진, 영상, 소리, PDF, 한글, 워드, 파워포인트, 엑셀 파일만 올릴 수 있어요.")
+    want = KINDS[kind]
+    if want == "text":
+        ok = b"\0" not in head or head[:2] in (b"\xff\xfe", b"\xfe\xff")
+    elif want is None:
+        ok = head[4:8] in (b"ftyp", b"moov", b"wide", b"mdat", b"free")
+    else:
+        ok = head.startswith(want)
+    if not ok:
+        raise Refuse(400, "파일 내용이 형식과 맞지 않아요. 원래 파일을 다시 골라 주세요.")
+
+
+def check_editable(card, teacher, action="", to=None):
+    """학생은 '할 일'과 '작업 중'에서만 고친다. 교사가 보는 결과물이 검토 도중 바뀌지 않게 한다."""
+    if teacher or card["st"] < 2 or action in ("restore", "again"):
+        return
+    if card["st"] == 3 and card["res"] == "ok":
+        raise Refuse(403, "통과한 카드예요. 고치려면 수정 요청을 보내 주세요.")
+    if action != "move":
+        raise Refuse(403, "검토를 요청한 카드예요. 요청을 취소한 뒤 고쳐 주세요." if card["st"] == 2 else "보완 시작하기를 누른 뒤 고쳐 주세요.")
+    if card["st"] == 3 and to != 1:
+        raise Refuse(403, "보완 시작하기를 눌러 고친 뒤 다시 요청해 주세요.")
+
+
+def load_card(raw):
+    """카드를 읽는다. st: 0 할 일, 1 작업 중, 2 검토 요청, 3 검토 결과. res: "", ok 통과, redo 보완 필요."""
+    card = json.loads(raw)
+    card.setdefault("files", [])
+    card.setdefault("again", "")  # 통과한 뒤 학생이 보낸 수정 요청의 이유
+    card.setdefault("res", "ok" if card["st"] == 3 else "")  # v0.1.0의 '완료'는 통과로 본다.
+    return card
 
 
 def check_link(value):
@@ -104,6 +150,11 @@ class Board:
         # 서버를 다시 켜도 화면이 옛 번호와 헷갈리지 않도록 시각에서 시작한다.
         self.version = int(time.time() * 1000)
         self.fails = {}
+        self.files = folder / "files"
+        self.files.mkdir(exist_ok=True)
+        for left in self.files.glob("*.part"):
+            left.unlink(missing_ok=True)
+        self.sweep()
 
     # ---- 저장소 ----
     def meta(self, key, default=None):
@@ -116,7 +167,7 @@ class Board:
     def add_card(self, g, title, who="", days=7):
         if self.db.execute("SELECT COUNT(*) FROM cards").fetchone()[0] >= MAX_CARDS:
             raise Refuse(400, "카드가 너무 많아요. 선생님에게 알려 주세요.")
-        body = dict(t=title, who=who, st=0, due=(date.today() + timedelta(days=days)).isoformat(), link="", stuck="", fb=[], steps=[], req="")
+        body = dict(t=title, who=who, st=0, due=(date.today() + timedelta(days=days)).isoformat(), link="", stuck="", res="", again="", files=[], fb=[], steps=[], req="")
         self.db.execute("INSERT INTO cards(g,body) VALUES(?,?)", (g, json.dumps(body, ensure_ascii=False)))
 
     def new_session(self, role, g=0, nick=""):
@@ -145,13 +196,48 @@ class Board:
         self.fails.setdefault((kind, ip), []).append(time.time())
         raise Refuse(403, message)
 
+    # ---- 첨부 파일 ----
+    def sweep(self):
+        """어느 카드에도 없는 파일을 디스크에서 지운다."""
+        used = {f["id"] for (raw,) in self.db.execute("SELECT body FROM cards") for f in load_card(raw)["files"]}
+        for path in self.files.iterdir():
+            if path.suffix != ".part" and path.name not in used:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass  # 누가 내려받는 중이면 다음에 지운다.
+
+    def file_card(self, who, cid):
+        row = self.db.execute("SELECT g,body FROM cards WHERE id=? AND gone=0", (cid,)).fetchone()
+        if not row or (who["role"] != "teacher" and row[0] != who["g"]):
+            raise Refuse(404, "카드가 없어요. 다른 사람이 지웠을 수 있어요.")
+        card = load_card(row[1])
+        check_editable(card, who["role"] == "teacher")
+        if len(card["files"]) >= MAX_FILES:
+            raise Refuse(400, f"파일은 카드마다 {MAX_FILES}개까지 올릴 수 있어요.")
+        return card
+
+    def attach(self, who, cid, name, size, part):
+        card = self.file_card(who, cid)  # 올리는 동안 상태가 바뀌었을 수 있어 다시 확인한다.
+        fid = part.stem
+        card["files"].append(dict(id=fid, name=name, size=size, by=who["nick"]))
+        self.db.execute("UPDATE cards SET body=? WHERE id=?", (json.dumps(card, ensure_ascii=False), cid))
+        part.replace(self.files / fid)
+
+    def find_file(self, who, fid):
+        for g, raw in self.db.execute("SELECT g,body FROM cards WHERE gone=0"):
+            for f in load_card(raw)["files"]:
+                if f["id"] == fid and (who["role"] == "teacher" or g == who["g"]):
+                    return f
+        raise Refuse(404, "파일이 없어요. 다른 사람이 지웠을 수 있어요.")
+
     # ---- 화면에 보낼 상태 ----
     def state(self, who):
         teacher = who["role"] == "teacher"
         rows = self.db.execute("SELECT id,g,body FROM cards WHERE gone=0" + ("" if teacher else " AND g=?") + " ORDER BY id", () if teacher else (who["g"],))
         cards = []
         for cid, g, body in rows:
-            card = dict(json.loads(body), id=cid, g=g)
+            card = dict(load_card(body), id=cid, g=g)
             if not teacher:
                 card["req"] = bool(card["req"])  # 승인 전 초안은 학생에게 보내지 않는다.
             cards.append(card)
@@ -209,7 +295,7 @@ class Board:
         if action == "add":
             g = number(body, "g", 1, self.meta("groups")) if teacher else who["g"]
             return self.add_card(g, text(body, "t", 60, True), who["nick"])
-        if action in ("all", "code", "clear", "req", "drop", "fb") and not teacher:
+        if action in ("all", "code", "clear", "req", "drop", "fb", "review", "reopen") and not teacher:
             raise Refuse(403, "선생님만 할 수 있어요.")
         if action == "all":
             title = text(body, "t", 60, True)
@@ -226,22 +312,47 @@ class Board:
         row = self.db.execute("SELECT g,gone,body FROM cards WHERE id=?", (cid,)).fetchone()
         if not row or (not teacher and row[0] != who["g"]) or (row[1] and action != "restore"):
             raise Refuse(404, "카드가 없어요. 다른 사람이 지웠을 수 있어요.")
-        card = json.loads(row[2])
-        if not teacher and card["st"] == 3:
-            raise Refuse(403, "완료 확인을 받은 카드는 바꿀 수 없어요.")
+        card = load_card(row[2])
+        check_editable(card, teacher, action, body.get("st"))
 
         if action in ("del", "restore"):
             self.db.execute("UPDATE cards SET gone=? WHERE id=?", (int(action == "del"), cid))
             return
         if action == "move":
             to = number(body, "st", 0, 3)
-            if not teacher and to == 3:
-                raise Refuse(403, "완료는 선생님이 결과물을 확인한 뒤 바뀌어요.")
+            if to == 3:
+                raise Refuse(403, "검토 결과는 선생님이 통과나 보완 필요를 정하면 나타나요.")
             if card["st"] != number(body, "from", 0, 3):
                 raise Refuse(409, "다른 사람이 먼저 옮긴 카드예요. 지금 위치를 확인해 주세요.")
             card["st"] = to
-            if to == 3:
+            card["again"] = ""
+            if card["res"] == "ok":
+                card["res"] = ""  # 교사가 통과를 거둔 경우. 보완 필요는 다시 검토받을 때까지 남긴다.
+        elif action == "review":
+            if card["st"] not in (2, 3):
+                raise Refuse(409, "학생이 검토 요청을 취소했어요. 카드를 다시 확인해 주세요.")
+            res, note = body.get("res"), text(body, "text", 500)
+            if res not in ("ok", "redo"):
+                raise Refuse(400, "입력 형식이 맞지 않아요.")
+            if res == "redo" and not note:
+                raise Refuse(400, "무엇을 보완하면 되는지 피드백에 적어 주세요.")
+            card["st"], card["res"], card["again"] = 3, res, ""
+            if note:
+                card["fb"] = (card["fb"] + [note])[-30:]
+            if res == "ok":
                 card["stuck"] = card["req"] = ""
+        elif action == "unfile":
+            card["files"] = [f for f in card["files"] if f["id"] != body.get("file")]
+        elif action == "again":
+            if teacher or card["st"] != 3 or card["res"] != "ok":
+                raise Refuse(409, "통과한 카드만 수정 요청을 보낼 수 있어요.")
+            card["again"] = text(body, "text", 100)  # 빈 글이면 요청을 취소한다.
+        elif action == "reopen":
+            if not card["again"]:
+                raise Refuse(409, "학생이 수정 요청을 취소했거나 이미 처리했어요.")
+            card["again"] = ""
+            if body.get("ok") is True:
+                card["st"], card["res"] = 1, ""
         elif action == "save":
             fields, base = body.get("fields"), body.get("base")
             if not isinstance(fields, dict) or not isinstance(base, dict):
@@ -336,12 +447,66 @@ class Handler(BaseHTTPRequestHandler):
                     same = parse_qs(url.query).get("v") == [str(self.board.version)]
                     data = dict(same=True) if same else self.board.state(who)
                 return self.reply(200, data)
+            if url.path == "/api/file":
+                return self.download((parse_qs(url.query).get("id") or [""])[0])
             raise Refuse(404, "없는 주소예요.")
         except Refuse as e:
             self.reply(e.status, dict(error=e.message))
 
+    def upload(self):
+        self.close_connection = True  # 거절할 때 남은 내용을 읽지 않고 끊는다.
+        board, part = self.board, None
+        try:
+            size, cid = int(self.headers.get("Content-Length") or 0), int(self.headers.get("X-Card") or 0)
+            name = re.sub(r'[\x00-\x1f<>:"/\\|?*\u202a-\u202e\u2066-\u2069]', "_", unquote(self.headers.get("X-File-Name") or "")).strip(" .")[-100:]
+            if not name or size <= 0:
+                raise Refuse(400, "빈 파일은 올릴 수 없어요.")
+            if size > MAX_FILE:
+                raise Refuse(413, f"파일은 {MAX_FILE // 1024**2}MB까지 올릴 수 있어요.")
+            with board.lock:
+                who = board.session(self.token())
+                board.file_card(who, cid)
+                if size + sum(p.stat().st_size for p in board.files.iterdir()) > MAX_TOTAL:
+                    raise Refuse(400, "저장 공간이 가득 찼어요. 선생님에게 알려 주세요.")
+            head = self.rfile.read(min(size, 65536))
+            check_file(name, head)
+            part, left = board.files / (secrets.token_hex(16) + ".part"), size - len(head)
+            with part.open("wb") as out:
+                out.write(head)
+                while left:
+                    chunk = self.rfile.read(min(left, 65536))
+                    if not chunk:
+                        raise Refuse(400, "올리는 중에 연결이 끊겼어요.")
+                    out.write(chunk)
+                    left -= len(chunk)
+            board.change(lambda: board.attach(board.session(self.token()), cid, name, size, part))
+            self.reply(200, dict(ok=True))
+        finally:
+            if part:
+                part.unlink(missing_ok=True)
+
+    def download(self, fid):
+        with self.board.lock:
+            f = self.board.find_file(self.board.session(self.token()), fid)
+            try:
+                source = (self.board.files / f["id"]).open("rb")
+            except OSError:
+                raise Refuse(404, "파일을 찾을 수 없어요.") from None
+        with source:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(f["size"]))
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(f["name"]))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while chunk := source.read(65536):
+                self.wfile.write(chunk)
+
     def do_POST(self):
         try:
+            if self.path == "/api/upload":
+                return self.upload()
             size = int(self.headers.get("Content-Length") or 0)
             if not 0 < size <= 20000 or self.headers.get_content_type() != "application/json":
                 self.close_connection = True
@@ -357,6 +522,9 @@ class Handler(BaseHTTPRequestHandler):
                 token = board.change(lambda: board.enter(action, body, self.client_address[0], self.local()))
                 return self.reply(200, dict(token=token))
             board.change(lambda: board.act(action, body, board.session(self.token())))
+            if action in ("unfile", "clear"):
+                with board.lock:
+                    board.sweep()
             self.reply(200, dict(ok=True))
         except Refuse as e:
             self.reply(e.status, dict(error=e.message))
