@@ -1,0 +1,7 @@
+# 교사 비밀번호 해시와 학생 자료가 들어 있으므로 절대 올리지 않는다.
+data/
+*.sqlite*
+__pycache__/
+build/
+dist/
+*.spec
