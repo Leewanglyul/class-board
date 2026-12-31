@@ -3,6 +3,7 @@
 실행: python server.py [--port 8010] [--host 0.0.0.0] [--data 폴더]
 """
 import argparse
+import gzip
 import hashlib
 import hmac
 import json
@@ -16,6 +17,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
+from collections import OrderedDict
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,6 +42,8 @@ DRAFTS = [
 MAX_CARDS = 1000
 MAX_STUDENTS = 500
 MAX_LOG = 500
+MAX_WAIT = 25  # 바뀐 것이 없을 때 답을 미루는 가장 긴 시간(초)
+MAX_WAITERS = 400
 KEEP = 7  # 남겨 두는 자동 백업 수
 STAGES = ("할 일", "작업 중", "검토 요청", "검토 결과")
 FIELDS = dict(t="과제 이름", who="담당", due="마감일", link="결과물 링크", stuck="막힌 점")
@@ -146,12 +151,14 @@ def check_due(value):
 class Online:
     """교사가 연 시간에만 열리는 온라인 입구.
 
-    고정 주소가 있으면 교사가 따로 켜 둔 Tunnel을 쓰고, 없으면 cloudflared로 임시 주소를 만든다.
+    고정 주소와 토큰 파일이 있으면 이 프로그램이 cloudflared를 켜고, 끊기면 다시 잇는다.
+    고정 주소만 있으면 교사가 따로 켜 둔 Tunnel을 쓰고, 둘 다 없으면 임시 주소를 만든다.
     """
 
     def __init__(self, board):
         self.board, self.port = board, None
         self.until, self.url, self.note, self.process, self.timer = 0, "", "", None, None
+        self.check, self.turn, self.wait = "", 0, 2
 
     def is_open(self):
         return time.time() < self.until
@@ -160,40 +167,75 @@ class Online:
         beside = HOME / "cloudflared.exe"
         return str(beside) if beside.exists() else shutil.which("cloudflared")
 
-    def command(self):
-        return [self.program(), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.port}"]
+    def token_file(self):
+        path = HOME / "tunnel-token.txt"
+        return path if path.exists() else None
+
+    def command(self, fixed):
+        start = [self.program(), "tunnel", "--no-autoupdate"]
+        # 토큰은 명령줄에 쓰면 다른 프로그램에 보이므로 파일 위치만 넘긴다.
+        return start + (["run", "--token-file", str(self.token_file())] if fixed else ["--url", f"http://127.0.0.1:{self.port}"])
 
     def open(self, hours, fixed):
         if not self.port:
             raise Refuse(409, "온라인 입구를 준비하지 못했어요. 프로그램을 껐다가 다시 켜 주세요.")
-        if not fixed and not self.program():
+        if (not fixed or self.token_file()) and not self.program():
             raise Refuse(409, "cloudflared 프로그램이 없어요. 사용안내의 온라인 접속 부분을 봐 주세요.")
         self.close()
-        if fixed:
-            self.url = fixed
-        else:
-            self.note = "온라인 주소를 만들고 있어요."
-            try:
-                self.process = subprocess.Popen(self.command(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
-            except OSError:
-                self.note = ""
-                raise Refuse(500, "cloudflared를 실행하지 못했어요. 백신이나 학교 보안 설정이 막았는지 확인해 주세요.") from None
-            threading.Thread(target=self.watch, args=(self.process,), daemon=True).start()
+        self.url = fixed
+        if not fixed or self.token_file():
+            self.note = "" if fixed else "온라인 주소를 만들고 있어요."
+            self.launch(fixed)
         self.until = time.time() + hours * 3600
-        self.timer = threading.Timer(hours * 3600, self.expire)
+        self.set_timer()
+        threading.Thread(target=self.keep_checking, args=(self.turn,), daemon=True).start()
+
+    def launch(self, fixed):
+        try:
+            self.process = subprocess.Popen(self.command(fixed), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        except OSError:
+            self.note = ""
+            raise Refuse(500, "cloudflared를 실행하지 못했어요. 백신이나 학교 보안 설정이 막았는지 확인해 주세요.") from None
+        threading.Thread(target=self.watch, args=(self.process, fixed), daemon=True).start()
+
+    def extend(self):
+        if not self.is_open():
+            raise Refuse(409, "온라인 접속이 이미 닫혔어요. 다시 열어 주세요.")
+        self.until = min(self.until + 3600, time.time() + 8 * 3600)
+        self.set_timer()
+
+    def set_timer(self):
+        if self.timer:
+            self.timer.cancel()
+        self.timer = threading.Timer(max(0, self.until - time.time()), self.expire)
         self.timer.daemon = True
         self.timer.start()
 
-    def watch(self, process):
-        blocked = False
+    def watch(self, process, fixed):
+        blocked, began = False, time.time()
         for line in process.stderr:
-            blocked = blocked or "failed to request quick Tunnel" in line
-            found = re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", line)
+            blocked = blocked or "failed to request quick Tunnel" in line or "token is not valid" in line
+            found = None if fixed else re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", line)
             if found:
                 self.update(process, found[0], "")
         process.wait()
         process.stderr.close()
-        self.update(process, "", "임시 주소를 만들지 못했어요. 이 네트워크나 보안 프로그램이 trycloudflare.com을 막았을 수 있어요. 전산 담당자에게 확인하거나 고정 주소를 써 주세요." if blocked else "온라인 연결이 끊겨서 닫았어요. 다시 열어 주세요.")
+        if not fixed:
+            return self.update(process, "", "임시 주소를 만들지 못했어요. 이 네트워크나 보안 프로그램이 trycloudflare.com을 막았을 수 있어요. 전산 담당자에게 확인하거나 고정 주소를 써 주세요." if blocked else "온라인 연결이 끊겨서 닫았어요. 다시 열어 주세요.")
+        if blocked:
+            return self.update(process, "", "연결 토큰이 맞지 않아 닫았어요. tunnel-token.txt의 내용을 확인해 주세요.")
+        # 고정 주소는 그대로이므로 다시 이으면 학생은 하던 화면에서 이어진다.
+        self.wait = 2 if time.time() - began > 60 else min(self.wait * 2, 30)
+        self.update(process, fixed, "연결 프로그램이 멈춰 다시 잇고 있어요.")
+        time.sleep(self.wait)
+        with self.board.lock:
+            if self.process is process and self.is_open():
+                try:
+                    self.launch(fixed)
+                except Refuse as e:
+                    self.close()
+                    self.note = e.message
+                    self.board.bump()
 
     def update(self, process, url, note):
         with self.board.lock:
@@ -201,30 +243,72 @@ class Online:
                 if not url:  # 연결 프로그램이 끝났으면 열려 있다고 보이지 않게 닫는다.
                     self.close()
                 self.url, self.note = url, note
-                self.board.version += 1
+                self.board.bump()
+
+    # ---- 실제 인터넷 주소로 들어와지는지 확인 ----
+    def look(self, url):
+        """학생처럼 인터넷 주소로 들어가 본다. 결과: good, slow, wrong(다른 곳으로 연결), open(교사 입구로 연결), bad."""
+        began = time.time()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url + "/api/info", headers={"User-Agent": "ClassBoard"}), timeout=10) as r:
+                info = json.loads(r.read(5000))
+        except ValueError:
+            return "wrong"
+        except OSError:
+            return "bad"
+        if not isinstance(info, dict) or info.get("id") != self.board.id:
+            return "wrong"
+        return "open" if not info.get("online") else "slow" if time.time() - began > 1.5 else "good"
+
+    def keep_checking(self, turn, pause=30):
+        misses = 0
+        while True:
+            with self.board.lock:
+                url = self.url if self.turn == turn and self.is_open() else None
+            if url is None:
+                return
+            found = self.look(url) if url else ""
+            misses = 0 if found in ("good", "slow") else misses + 1
+            with self.board.lock:
+                if self.turn != turn:
+                    return
+                if found == "open":
+                    self.close()
+                    self.note = f"고정 주소가 교사 화면까지 인터넷에 열고 있어서 닫았어요. Cloudflare 설정에서 연결할 곳을 http://127.0.0.1:{self.port}(으)로 바꿔 주세요."
+                    return self.board.bump()
+                if found in ("good", "slow") and self.note:
+                    self.note = ""
+                    self.board.bump()
+                if found != self.check and (found in ("good", "slow") or misses > 2):
+                    self.check = found
+                    self.board.bump()
+            time.sleep(pause if found in ("good", "slow") else 3)
 
     def expire(self):
         with self.board.lock:
             if not self.is_open():
                 self.close()
-                self.board.version += 1
+                self.board.bump()
 
     def close(self):
         process, self.process = self.process, None
         if self.timer:
             self.timer.cancel()
-        self.until, self.url, self.note, self.timer = 0, "", "", None
+        self.until, self.url, self.note, self.timer, self.check = 0, "", "", None, ""
+        self.turn += 1
         if process and process.poll() is None:
             process.terminate()
 
     def state(self, fixed):
-        return dict(open=self.is_open(), until=time.strftime("%H:%M", time.localtime(self.until)) if self.until else "", url=self.url, note=self.note, fixed=fixed, ready=bool(fixed or self.program()))
+        return dict(open=self.is_open(), until=time.strftime("%H:%M", time.localtime(self.until)) if self.until else "", url=self.url, note=self.note, check=self.check, fixed=fixed, auto=bool(self.token_file()), port=self.port, ready=bool(fixed and not self.token_file() or self.program()))
 
 
 class Board:
     def __init__(self, folder):
         folder.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self.changed = threading.Condition(self.lock)
+        self.waiters, self.done, self.id = 0, OrderedDict(), secrets.token_hex(8)
         self.backups = folder / "backup"
         self.backups.mkdir(exist_ok=True)
         self.bring_back(folder)
@@ -304,7 +388,7 @@ class Board:
                 self.saved_at, self.saved_error = time.strftime("%Y-%m-%d %H:%M"), False
             except (OSError, sqlite3.Error):
                 self.saved_error = True
-            self.version += 1
+            self.bump()
             self.saved = self.version
 
     def backup_often(self):
@@ -525,12 +609,14 @@ class Board:
             g = number(body, "g", 1, self.meta("groups")) if teacher else who["g"]
             title = text(body, "t", 60, True)
             return self.log(me, "카드를 추가함", self.add_card(g, title, who["nick"]), g, title)
-        if action in ("all", "code", "clear", "req", "drop", "fb", "review", "reopen", "sfb", "unsfb", "pin", "kick", "online", "offline", "url", "purge") and not teacher:
+        if action in ("all", "code", "clear", "req", "drop", "fb", "review", "reopen", "sfb", "unsfb", "pin", "kick", "online", "offline", "extend", "url", "purge") and not teacher:
             raise Refuse(403, "선생님만 할 수 있어요.")
         if action in ("sfb", "unsfb", "pin", "kick"):
             return self.act_student(action, body)
         if action == "online":
             return self.online.open(number(body, "hours", 1, 8), self.meta("url", ""))
+        if action == "extend":
+            return self.online.extend()
         if action == "offline":
             return self.online.close()
         if action == "url":
@@ -652,6 +738,47 @@ class Board:
         if what:
             self.log(me, what, cid, row[0], card["t"])
 
+    def bump(self):
+        """바뀌었음을 알리고, 기다리던 화면을 깨운다. lock을 잡고 부른다."""
+        self.version += 1
+        self.changed.notify_all()
+
+    def look(self, who, seen, wait):
+        """화면이 가진 것(seen)과 달라질 때까지 최대 wait초 기다렸다가 상태를 돌려준다.
+
+        다른 모둠의 일처럼 이 사람에게 보이지 않는 변화에는 답하지 않는다.
+        """
+        end, waiting = time.time() + min(wait, MAX_WAIT), False
+        with self.lock:
+            try:
+                while True:
+                    data = self.state(who())
+                    v = data.pop("v")
+                    raw = json.dumps(data, ensure_ascii=False)
+                    h = hashlib.sha256(raw.encode()).hexdigest()[:16]
+                    if h != seen:
+                        return dict(data, v=v, h=h)
+                    left = end - time.time()
+                    if left <= 0 or (not waiting and self.waiters >= MAX_WAITERS):
+                        return dict(same=True)
+                    if not waiting:
+                        waiting = True
+                        self.waiters += 1
+                    self.changed.wait(left)
+            finally:
+                self.waiters -= waiting
+
+    def once(self, key, work):
+        """같은 요청이 다시 오면(답이 중간에 사라져 화면이 다시 보낸 경우) 두 번 처리하지 않는다."""
+        with self.lock:
+            if key and key in self.done:
+                return
+            self.change(work)
+            if key:
+                self.done[key] = True
+                while len(self.done) > 3000:
+                    self.done.popitem(last=False)
+
     def change(self, work):
         """한 번에 하나씩 처리하고, 중간에 실패하면 전부 되돌린다."""
         with self.lock:
@@ -662,7 +789,7 @@ class Board:
             except BaseException:
                 self.db.execute("ROLLBACK")
                 raise
-            self.version += 1
+            self.bump()
             return result
 
 
@@ -676,11 +803,19 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # 접속 기록을 남기지 않는다.
 
-    def reply(self, status, data, kind="application/json"):
+    def reply(self, status, data, kind="application/json", tag=""):
         raw = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode()
+        packed = len(raw) > 600 and "gzip" in self.headers.get("Accept-Encoding", "")
+        if packed:
+            raw = gzip.compress(raw, 5)
         self.send_response(status)
+        if packed:
+            self.send_header("Content-Encoding", "gzip")
+        if tag:  # 화면 파일은 바뀌지 않았으면 다시 보내지 않는다.
+            self.send_header("ETag", tag)
+            self.send_header("Vary", "Accept-Encoding")
         for key, value in {
-            "Content-Type": kind + "; charset=utf-8", "Content-Length": str(len(raw)), "Cache-Control": "no-store",
+            "Content-Type": kind + "; charset=utf-8", **({} if status == 304 else {"Content-Length": str(len(raw))}), "Cache-Control": "no-cache" if tag else "no-store",
             "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
             "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
         }.items():
@@ -700,6 +835,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.online and not self.board.online.is_open():
             self.close_connection = True
             raise Refuse(503, "지금은 온라인 수업 시간이 아니에요.")
+        if not self.online and self.headers.get("CF-Connecting-IP") and self.path != "/api/info":
+            # Tunnel을 교사용 입구에 잘못 연결한 경우. 비밀번호를 알아도 들어올 수 없게 한다.
+            self.close_connection = True
+            raise Refuse(403, "이 주소는 온라인으로 쓸 수 없어요.")
 
     def address(self):
         # 온라인 입구에는 이 PC의 cloudflared만 연결하므로 Cloudflare가 알려 준 주소를 쓴다.
@@ -713,24 +852,35 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
         return not self.online and self.client_address[0] == "127.0.0.1" and host in ("127.0.0.1", "localhost")
 
+    def request_key(self):
+        rid = self.headers.get("X-Request", "")
+        return (digest(self.token()), self.path, rid) if re.fullmatch(r"[A-Za-z0-9-]{8,40}", rid) else None
+
     def do_GET(self):
         url = urlsplit(self.path)
         try:
+            if not self.online:
+                self.check_open()
             if url.path in FILES:
                 name, kind = FILES[url.path]
-                return self.reply(200, (WEB / name).read_bytes(), kind)
+                raw = (WEB / name).read_bytes()
+                tag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+                same = tag in self.headers.get("If-None-Match", "")
+                return self.reply(304 if same else 200, b"" if same else raw, kind, tag)
             if url.path == "/api/info" and self.online and not self.board.online.is_open():
-                return self.reply(200, dict(ready=False, local=False, online=True, title="", groups=1))
+                return self.reply(200, dict(ready=False, local=False, online=True, title="", groups=1, id=self.board.id))
             self.check_open()
             if url.path == "/api/info":
                 with self.board.lock:
-                    return self.reply(200, dict(ready=bool(self.board.meta("password")), local=self.local(), online=self.online, title=self.board.meta("title"), groups=self.board.meta("groups", 5)))
+                    return self.reply(200, dict(ready=bool(self.board.meta("password")), local=self.local(), online=self.online, title=self.board.meta("title"), groups=self.board.meta("groups", 5), id=self.board.id))
             if url.path == "/api/state":
-                with self.board.lock:
-                    who = self.who()
-                    same = parse_qs(url.query).get("v") == [str(self.board.version)]
-                    data = dict(same=True) if same else self.board.state(who)
-                return self.reply(200, data)
+                query = parse_qs(url.query)
+                wait = query.get("wait", ["0"])[0]
+
+                def who():  # 기다리는 동안 내보내지거나 온라인 시간이 끝났는지도 다시 본다.
+                    self.check_open()
+                    return self.who()
+                return self.reply(200, self.board.look(who, query.get("h", [""])[0], int(wait) if re.fullmatch(r"[0-9]{1,3}", wait) else 0))
             if url.path == "/api/file":
                 return self.download((parse_qs(url.query).get("id") or [""])[0])
             raise Refuse(404, "없는 주소예요.")
@@ -763,7 +913,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise Refuse(400, "올리는 중에 연결이 끊겼어요.")
                     out.write(chunk)
                     left -= len(chunk)
-            board.change(lambda: board.attach(self.who(), cid, name, size, part))
+            board.once(self.request_key(), lambda: board.attach(self.who(), cid, name, size, part))
             self.reply(200, dict(ok=True))
         finally:
             if part:
@@ -808,7 +958,7 @@ class Handler(BaseHTTPRequestHandler):
             if action in ("setup", "login", "join"):
                 token = board.change(lambda: board.enter(action, body, self.address(), self.local()))
                 return self.reply(200, dict(token=token))
-            board.change(lambda: board.act(action, body, self.who()))
+            board.once(self.request_key(), lambda: board.act(action, body, self.who()))
             if action in ("unfile", "purge", "clear"):
                 with board.lock:
                     board.wipe() if action == "clear" else board.sweep()

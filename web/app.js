@@ -73,12 +73,13 @@ function student(){
   const m=mine(S);
   return head(S.title,`${S.g}모둠, ${esc(S.nick)}<br>${m.length?`내가 맡은 과제 ${m.length}개 중 ${m.filter(pass).length}개 통과`:'아직 맡은 과제가 없어요. 카드에서 내가 맡기를 눌러 보세요.'}`,prog(S.g))+`<main class="in">${S.fb.length?`<section class="box mail"><h2>나에게 온 피드백</h2><p class="meta">나와 선생님만 볼 수 있어요.</p><ul>${S.fb.slice().reverse().map(f=>`<li class="card">${esc(f.t)}<p class="meta">${date(f.d)}</p></li>`).join('')}</ul></section>`:''}<div class="row sp">${adder()}<div class="row">${back()}<button id="b-leave" data-a="leave">수업 나가기</button></div></div>${lanes(S.g)}</main>`;
 }
+const CHECK={'':'인터넷에서 들어와지는지 확인하고 있어요.',good:'인터넷 주소로 들어와지는 것을 확인했어요.',slow:'들어와지지만 연결이 느려요. 큰 파일은 나중에 올리게 해 주세요.',bad:'인터넷 주소로 들어와지지 않아요. Tunnel이 켜져 있는지, 네트워크가 막지 않는지 확인해 주세요. 계속 다시 확인하고 있어요.',wrong:'이 주소가 다른 곳으로 연결돼요. 고정 주소와 Cloudflare 설정을 확인해 주세요.'};
 function onlineBox(){
-  const o=S.online;
-  if(o.open)return `<section class="box net on"><h2>${o.url?'온라인 접속이 열려 있어요':'온라인 접속을 준비하고 있어요'}</h2>${o.url?`<p class="addr">온라인 학생 주소: <b>${esc(o.url)}</b></p>`:`<p>${esc(o.note)}</p>`}<p class="meta">${esc(o.until)}에 저절로 닫힙니다. 주소와 수업 코드를 아는 사람은 누구나 들어올 수 있으니 수업 학생에게만 알려 주세요.</p><div class="row"><button id="b-off" class="bad" data-a="offline">지금 닫기</button>${o.url?`<button id="b-copy" data-a="copy">주소 복사</button><button data-a="qr" data-i="${esc(o.url)}">QR 코드 크게 보기</button>`:''}</div></section>`;
+  const o=S.online, sure=/good|slow/.test(o.check);
+  if(o.open)return `<section class="box net on"><h2>${sure?'온라인 접속이 열려 있어요':'온라인 접속을 준비하고 있어요'}</h2>${o.url?`<p class="addr">온라인 학생 주소: <b>${esc(o.url)}</b></p><p><b>${esc(o.note||CHECK[o.check])}</b></p>`:`<p>${esc(o.note)}</p>`}<p class="meta">${esc(o.until)}에 저절로 닫힙니다. 주소와 수업 코드를 아는 사람은 누구나 들어올 수 있으니 수업 학생에게만 알려 주세요.</p><div class="row"><button id="b-off" class="bad" data-a="offline">지금 닫기</button><button id="b-more" data-a="extend">1시간 더 열기</button>${o.url?`<button id="b-copy" data-a="copy">주소 복사</button><button data-a="qr" data-i="${esc(o.url)}">QR 코드 크게 보기</button>`:''}</div></section>`;
   return `<section class="box net"><h2>온라인 접속 (시험 중)</h2><p>다른 네트워크에 있는 학생도 인터넷으로 들어올 수 있게 합니다. 정한 시간이 지나면 저절로 닫힙니다.</p>${o.note?`<p class="err" role="alert">${esc(o.note)}</p>`:''}
   ${o.ready?`<form class="row" data-f="online"><label class="when">여는 시간 <select id="o-h">${[1,2,3,4,6,8].map(h=>`<option value="${h}">${h}시간</option>`).join('')}</select></label><button class="pri">온라인 접속 열기</button></form>`:'<p class="meta">cloudflared 프로그램이 필요합니다. 사용안내의 온라인 접속 부분을 봐 주세요.</p>'}
-  <details ${op('o-d')}><summary id="o-s">고정 주소 쓰기</summary><form data-f="url" class="fb"><label>미리 만들어 둔 Tunnel 주소 <input id="o-u" placeholder="https://board.example.com" maxlength="200" autocomplete="off" value="${esc(o.fixed)}"></label>${error('url')}<p class="meta">비워 두면 열 때마다 임시 주소를 새로 만듭니다.</p><div><button>주소 저장</button></div></form></details></section>`;
+  <details ${op('o-d')}><summary id="o-s">고정 주소 쓰기</summary><form data-f="url" class="fb"><label>미리 만들어 둔 Tunnel 주소 <input id="o-u" placeholder="https://board.example.com" maxlength="200" autocomplete="off" value="${esc(o.fixed)}"></label>${error('url')}<p class="meta">${o.auto?'연결 토큰 파일이 있어 이 보드가 연결을 직접 켜고, 끊기면 다시 잇고, 닫을 때 끕니다.':'따로 켜 둔 Tunnel을 씁니다. 연결 토큰 파일을 두면 보드가 직접 켜고 끕니다. 방법은 사용안내에 있습니다.'} Cloudflare에서 연결할 곳은 http://127.0.0.1:${o.port}입니다. 주소를 비워 두면 열 때마다 임시 주소를 새로 만듭니다.</p><div><button>주소 저장</button></div></form></details></section>`;
 }
 function teach(){
   if(U.look){const m=S.members[U.look]||[];
@@ -166,29 +167,39 @@ const clear=p=>{for(const k in U.d)if(k.startsWith(p))delete U.d[k]};
 function shut(){U.open=0;U.stu=0;U.qr='';U.base=null;if(S)U.err='';['c-','r-','f-','g-','p-'].forEach(clear)}
 
 /* ---- 서버와 주고받기 ---- */
-async function api(path,body){
-  const stop=new AbortController(),t=setTimeout(()=>stop.abort(),10000);
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const ticket=()=>[...crypto.getRandomValues(new Uint8Array(12))].map(b=>b.toString(16).padStart(2,'0')).join('');
+async function api(path,body,ms=10000,id=''){
+  const stop=new AbortController(),t=setTimeout(()=>stop.abort(),ms);
   try{
-    const r=await fetch('/api/'+path,{method:body?'POST':'GET',signal:stop.signal,headers:{...(body&&{'Content-Type':'application/json'}),...(token&&{Authorization:'Bearer '+token})},body:body&&JSON.stringify(body)});
+    const r=await fetch('/api/'+path,{method:body?'POST':'GET',signal:stop.signal,headers:{...(body&&{'Content-Type':'application/json'}),...(id&&{'X-Request':id}),...(token&&{Authorization:'Bearer '+token})},body:body&&JSON.stringify(body)});
     const j=await r.json();
     $('net').hidden=true;
     if(!r.ok)throw Object.assign(new Error(j.error),{status:r.status});
     return j;
-  }catch(e){if(!e.status){$('net').hidden=false;e=Object.assign(new Error('서버에 연결하지 못했어요. 잠시 뒤 다시 해 주세요.'),{status:0})}throw e}
+  }catch(e){if(!e.status){if(body)$('net').hidden=false;e=Object.assign(new Error('서버에 연결하지 못했어요. 잠시 뒤 다시 해 주세요.'),{status:0})}throw e}
   finally{clearTimeout(t)}
 }
+/* 답을 받지 못하면 같은 번호로 다시 보낸다. 서버는 같은 번호를 한 번만 처리하므로 카드가 두 번 생기지 않는다. */
+async function post(path,body){
+  const id=ticket();
+  for(let n=0;;n++)try{return await api(path,body,10000,id)}
+  catch(e){if(e.status||n>3)throw e;say('연결이 불안정해 다시 보내고 있어요.');await sleep(500*2**n)}
+}
 function out(m){token='';tab.set('token','');S=null;U.look=0;U.gone=0;U.sure=false;shut();U.d={};if(m)say(m)}
-async function pull(){
+/* wait초 동안 바뀐 것을 기다린다. 서버는 내 화면이 달라질 때만 답한다. */
+async function pull(wait=0){
   if(!token){if(!info||!info.ready||info.online){const j=await api('info');if(JSON.stringify(j)!==JSON.stringify(info)){info=j;dirty=true}}return}
   const mine=token;
-  try{const j=await api('state?v='+(S?S.v:''));if(token===mine&&!j.same&&(!S||j.v>=S.v||j.role!==S.role)){S=j;dirty=true}}
-  catch(e){if((e.status===401||e.status===503)&&token===mine){out(e.status===503?'온라인 수업이 끝났어요.':'수업에서 나왔어요. 다시 들어와 주세요.');info=null;dirty=true;return pull()}throw e}
+  try{const j=await api(`state?h=${S?S.h:''}&wait=${wait}`,null,(wait+12)*1000);if(token===mine&&!j.same&&(!S||(j.v>=S.v&&j.h!==S.h)||j.role!==S.role)){S=j;dirty=true}}
+  catch(e){if(e.status===503&&token===mine){if(S)say('온라인 수업이 닫혔어요. 다시 열리면 이어서 할 수 있어요.');if(S||!info){S=null;info={online:true,ready:false};dirty=true}return}
+    if(e.status===401&&token===mine){out('수업에서 나왔어요. 다시 들어와 주세요.');info=null;dirty=true;return pull()}throw e}
 }
 /* 성공하면 true. 실패하면 쓰던 내용을 남긴 채 이유를 보여 준다. */
 async function send(path,body,done,form){
   if(sending)return false;
   sending=true;let ok=false;
-  try{await api(path,body);ok=true;U.err=''}
+  try{await post(path,body);ok=true;U.err=''}
   catch(e){if(e.status===401){out('수업에서 나왔어요. 다시 들어와 주세요.');info=null}else if(form){U.err=e.message;U.at=form}else say(e.message)}
   sending=false;
   if(ok&&done)done();
@@ -206,16 +217,17 @@ async function lighter(f){
 }
 async function upload(f){
   if(sending||!f)return;
-  sending=true;const id=U.open;let m='파일을 올렸어요.';
+  sending=true;const id=U.open, key=ticket();let m='파일을 올렸어요.';
   try{
     const b=await lighter(f);
     if(b.size>MAX)throw new Error('파일은 30MB까지 올릴 수 있어요.');
     say('파일을 올리고 있어요.');
-    await new Promise((ok,no)=>{const x=new XMLHttpRequest();x.open('POST','/api/upload');x.timeout=600000;
-      x.setRequestHeader('Authorization','Bearer '+token);x.setRequestHeader('Content-Type','application/octet-stream');x.setRequestHeader('X-Card',id);x.setRequestHeader('X-File-Name',encodeURIComponent(f.name));
+    const go=()=>new Promise((ok,no)=>{const x=new XMLHttpRequest();x.open('POST','/api/upload');x.timeout=600000;
+      x.setRequestHeader('Authorization','Bearer '+token);x.setRequestHeader('Content-Type','application/octet-stream');x.setRequestHeader('X-Card',id);x.setRequestHeader('X-Request',key);x.setRequestHeader('X-File-Name',encodeURIComponent(f.name));
       x.upload.onprogress=e=>say(`파일을 올리고 있어요. ${Math.round(e.loaded/e.total*100)}%`);
-      x.onload=()=>{let j={};try{j=JSON.parse(x.responseText)}catch{}x.status===200?ok():no(new Error(j.error||'파일을 올리지 못했어요.'))};
+      x.onload=()=>{let j={};try{j=JSON.parse(x.responseText)}catch{}x.status===200?ok():no(Object.assign(new Error(j.error||'파일을 올리지 못했어요.'),{told:!!j.error}))};
       x.onerror=x.ontimeout=()=>no(new Error('파일을 올리지 못했어요. 형식과 연결을 확인하고 다시 해 주세요.'));x.send(b)});
+    for(let n=0;;n++)try{await go();break}catch(e){if(e.told||n>1)throw e;say('연결이 끊겨 파일을 다시 올리고 있어요.');await sleep(1500*2**n)}
   }catch(e){m=e.message}
   sending=false;say(m);await pull().catch(()=>{});draw();
 }
@@ -244,6 +256,7 @@ const A={
   qr(i){shut();U.qr=i;draw()},
   untrash(i){return send('restore',{id:+i},()=>{if(U.gone===+i)U.gone=0;say('카드를 되살렸어요.')})},
   purge(){return send('purge',{},()=>{U.sure=false;U.gone=0;say('휴지통을 비웠어요.')})},
+  extend(){return send('extend',{},()=>say('1시간 더 열어 두었어요.'))},
   offline(){return send('offline',{},()=>say('온라인 접속을 닫았어요.'))},
   copy(){navigator.clipboard?.writeText(S.online.url).then(()=>say('주소를 복사했어요.'),()=>say('복사하지 못했어요. 주소를 직접 선택해 주세요.'))},
   stu(i){shut();U.sure=false;U.stu=+i;draw()},
@@ -310,12 +323,26 @@ document.addEventListener('dragover',e=>{const l=e.target.closest('.lane');if(dr
 document.addEventListener('drop',e=>{const l=e.target.closest('.lane');if(drag&&l){e.preventDefault();const i=drag;drag=0;over();A.move(i,l.dataset.l)}});
 document.addEventListener('dragend',()=>{drag=0;down=false;over()});
 
+/* 연결이 끊기면 간격을 늘려 가며 다시 잇는다. 여럿이 한꺼번에 몰리지 않게 조금씩 어긋나게 한다. */
+let fails=0, wake=()=>{};
+const nap=ms=>new Promise(r=>{const t=setTimeout(r,ms);wake=()=>{clearTimeout(t);r()}});
 async function loop(){
-  if(!sending)await pull().catch(()=>{});
-  if(dirty&&!busy())draw();
-  setTimeout(loop,document.hidden?10000:2000);
+  for(;;){
+    const began=Date.now(), idle=document.hidden||!token||!S;let pause;
+    try{
+      if(!sending)await pull(idle||fails?0:20); /* 끊긴 뒤에는 바로 답을 받아 복구를 확인한다. */
+      fails=0;pause=document.hidden?10000:!token||!S?3000+Math.random()*2000:!dirty&&Date.now()-began<1000?2000:300;
+    }catch(e){
+      if(!e.status&&++fails>1)$('net').hidden=false;
+      pause=Math.min(8000,500*2**fails)*(.6+Math.random()*.4);
+    }
+    if(dirty&&!busy())draw();
+    await nap(pause);
+  }
 }
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!sending)pull().then(()=>{if(dirty&&!busy())draw()}).catch(()=>{})});
+setInterval(()=>{if(dirty&&!busy())draw()},400);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)wake()});
+addEventListener('online',()=>wake());
 // 화면을 다시 그려도 펼친 상태를 지킨다.
 document.addEventListener('toggle',e=>{if(e.target.id&&e.target.isConnected)U.op[e.target.id]=e.target.open},true);
 loop();

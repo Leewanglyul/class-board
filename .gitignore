@@ -5,3 +5,7 @@ __pycache__/
 build/
 dist/
 *.spec
+
+# 온라인 접속용 비밀 토큰과 프로그램
+tunnel-token.txt
+cloudflared.exe

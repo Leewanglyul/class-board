@@ -1,5 +1,6 @@
 """임시 폴더와 임시 포트에서 서버를 시험한다. 실제 수업 자료는 건드리지 않는다."""
 import http.client
+import gzip
 import json
 import sqlite3
 import sys
@@ -280,7 +281,7 @@ class SharedBoard(unittest.TestCase):
         online = self.server.RequestHandlerClass.board.online
         fake = "import sys,time;print('INF api.trycloudflare.com https://api.trycloudflare.com',file=sys.stderr);print('INF |  https://rain-map-test.trycloudflare.com  |',file=sys.stderr,flush=True);time.sleep(60)"
         online.program = lambda: "fake"
-        online.command = lambda: [sys.executable, "-c", fake]
+        online.command = lambda fixed: [sys.executable, "-c", fake]
         self.ok("online", dict(hours=1), self.t)
         for _ in range(100):
             if online.url:
@@ -299,7 +300,7 @@ class SharedBoard(unittest.TestCase):
         online = self.server.RequestHandlerClass.board.online
         online.program = lambda: "fake"
         for line, want in (("failed to request quick Tunnel: timeout", "trycloudflare.com"), ("https://a-b.trycloudflare.com", "끊겨서")):
-            online.command = lambda: [sys.executable, "-c", f"import sys;print({line!r},file=sys.stderr)"]
+            online.command = lambda fixed: [sys.executable, "-c", f"import sys;print({line!r},file=sys.stderr)"]
             self.ok("online", dict(hours=1), self.t)
             for _ in range(200):
                 if not online.is_open():
@@ -361,6 +362,123 @@ class SharedBoard(unittest.TestCase):
     def test_temp_folder_is_noticed(self):
         self.assertTrue(app.in_temp(Path(self.dir.name).resolve()))
         self.assertFalse(app.in_temp(Path.home()))
+
+    def test_waits_until_my_screen_changes(self):
+        first = self.state(self.s1)
+        path = f"state?h={first['h']}&wait="
+        self.assertTrue(self.ok(path + "0", token=self.s1)["same"])
+        got = []
+
+        def wait():
+            began = time.time()
+            got.append((self.ok(path + "3", token=self.s1), time.time() - began))
+        for act, same in ((lambda: self.ok("add", dict(t="다른 모둠"), self.s2), True), (lambda: self.ok("add", dict(t="우리 모둠"), self.s1), False)):
+            t = threading.Thread(target=wait)
+            t.start()
+            time.sleep(0.5)
+            act()
+            t.join()
+            data, spent = got.pop()
+            self.assertEqual(data.get("same", False), same)
+            self.assertTrue(spent > 2.5 if same else spent < 2, spent)
+        self.assertEqual(self.server.RequestHandlerClass.board.waiters, 0)
+
+    def test_waiting_ends_when_online_closes(self):
+        self.ok("url", dict(url="https://board.example.com"), self.t)
+        self.server.RequestHandlerClass.board.online.look = lambda url: "good"
+        self.ok("online", dict(hours=1), self.t)
+        h, got = self.web("state", token=self.s1)[1]["h"], []
+        t = threading.Thread(target=lambda: got.append(self.web(f"state?h={h}&wait=15", token=self.s1)[0]))
+        t.start()
+        time.sleep(0.5)
+        self.ok("offline", {}, self.t)
+        t.join(3)
+        self.assertEqual(got, [503])
+
+    def test_same_request_is_done_once(self):
+        for token, rid in ((self.s1, "same-request-1"), (self.s1, "same-request-1"), (self.s2, "same-request-1"), (self.s1, "same-request-2")):
+            self.ok("add", dict(t="한 번만"), token, **{"X-Request": rid})
+        self.assertEqual(sorted(c["g"] for c in self.state(self.t)["cards"] if c["t"] == "한 번만"), [1, 1, 2])
+        # 거절된 요청은 처리한 것으로 치지 않는다.
+        for _ in range(2):
+            self.no(400, "add", dict(t=""), self.s1, **{"X-Request": "refused-request"})
+
+    def test_files_are_small_and_reused(self):
+        def get(path, **headers):
+            c = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+            c.request("GET", path, headers=headers)
+            r = c.getresponse()
+            data = r.read()
+            c.close()
+            return r, data
+        r, raw = get("/app.js")
+        z, packed = get("/app.js", **{"Accept-Encoding": "gzip"})
+        self.assertEqual(gzip.decompress(packed), raw)
+        self.assertLess(len(packed), len(raw) / 2)
+        again, empty = get("/app.js", **{"If-None-Match": "W/" + r.getheader("ETag")})
+        self.assertEqual((again.status, empty), (304, b""))
+
+    def test_teacher_door_refuses_tunnel(self):
+        through = {"CF-Connecting-IP": "203.0.113.5"}
+        self.no(403, "login", dict(password=PASSWORD), **through)
+        self.no(403, "state", token=self.t, **through)
+        self.assertEqual(self.call("info", **through)[0], 200)
+
+    def test_checks_real_address(self):
+        board = self.server.RequestHandlerClass.board
+        online = board.online
+        door, main = (f"http://127.0.0.1:{s.server_address[1]}" for s in (self.server.door, self.server))
+        self.assertEqual(online.look(door), "good")
+        self.assertEqual(online.look(main), "open")
+        self.assertEqual(online.look("http://127.0.0.1:1"), "bad")
+        board.change(lambda: board.set_meta("url", door))
+        self.ok("online", dict(hours=1), self.t)
+        for _ in range(60):
+            if online.check:
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.state(self.t)["online"]["check"], "good")
+        until = online.until
+        self.no(403, "extend", {}, self.s1)
+        self.ok("extend", {}, self.t)
+        self.assertAlmostEqual(online.until - until, 3600, delta=5)
+        board.change(lambda: board.set_meta("url", main))  # 교사 입구로 잘못 연결하면 저절로 닫는다.
+        self.ok("online", dict(hours=1), self.t)
+        for _ in range(60):
+            if not online.is_open():
+                break
+            time.sleep(0.05)
+        self.assertIn("교사 화면", self.state(self.t)["online"]["note"])
+
+    def test_fixed_tunnel_is_joined_again(self):
+        board, home = self.server.RequestHandlerClass.board, app.HOME
+        online, app.HOME = board.online, Path(self.dir.name)
+        try:
+            (app.HOME / "tunnel-token.txt").write_text("not-a-real-token")
+            online.program, online.look, online.wait = lambda: "fake", lambda url: "good", 0.05
+            self.assertIn("--token-file", online.command("https://board.example.com"))
+            self.assertNotIn("not-a-real-token", " ".join(online.command("https://board.example.com")))
+            self.ok("url", dict(url="https://board.example.com"), self.t)
+            online.command = lambda fixed: [sys.executable, "-c", "import time;time.sleep(60)"]
+            self.ok("online", dict(hours=1), self.t)
+            first = online.process
+            first.kill()
+            for _ in range(100):
+                if online.process is not first:
+                    break
+                time.sleep(0.05)
+            second = online.process
+            self.assertIsNot(second, first)
+            self.assertEqual((online.is_open(), online.url), (True, "https://board.example.com"))
+            online.command = lambda fixed: [sys.executable, "-c", "import sys;print('Provided Tunnel token is not valid.',file=sys.stderr)"]
+            second.kill()
+            for _ in range(100):
+                if not online.is_open():
+                    break
+                time.sleep(0.05)
+            self.assertIn("토큰", self.state(self.t)["online"]["note"])
+        finally:
+            app.HOME = home
 
     def test_online_closes_by_itself(self):
         online = self.server.RequestHandlerClass.board.online
