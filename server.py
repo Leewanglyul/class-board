@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import OrderedDict
 from datetime import date, timedelta
@@ -42,6 +43,8 @@ DRAFTS = [
 MAX_CARDS = 1000
 MAX_STUDENTS = 500
 MAX_LOG = 500
+MAX_PHRASES = 20
+PHRASES = ["근거를 한 가지 더 적어 주세요.", "사진이나 그림을 함께 올려 주세요.", "핵심을 한 문장으로 정리해 주세요.", "설명이 구체적이라 이해하기 쉬워요."]
 MAX_WAIT = 25  # 바뀐 것이 없을 때 답을 미루는 가장 긴 시간(초)
 MAX_WAITERS = 400
 KEEP = 7  # 남겨 두는 자동 백업 수
@@ -123,6 +126,8 @@ def load_card(raw):
     """카드를 읽는다. st: 0 할 일, 1 작업 중, 2 검토 요청, 3 검토 결과. res: "", ok 통과, redo 보완 필요."""
     card = json.loads(raw)
     card.setdefault("files", [])
+    for key in ("stuck_at", "asked_at", "again_at", "req_at", "helped_at"):  # 기다리기 시작한 시각. 0이면 모름
+        card.setdefault(key, 0)
     card.setdefault("again", "")  # 통과한 뒤 학생이 보낸 수정 요청의 이유
     card.setdefault("res", "ok" if card["st"] == 3 else "")  # v0.1.0의 '완료'는 통과로 본다.
     return card
@@ -252,6 +257,9 @@ class Online:
         try:
             with urllib.request.urlopen(urllib.request.Request(url + "/api/info", headers={"User-Agent": "ClassBoard"}), timeout=10) as r:
                 info = json.loads(r.read(5000))
+        except urllib.error.HTTPError as e:
+            e.close()
+            return "bad" if e.code >= 500 else "wrong"  # 5xx는 Tunnel이 아직 이어지지 않은 때에도 나온다.
         except ValueError:
             return "wrong"
         except OSError:
@@ -404,6 +412,10 @@ class Board:
         self.saved_at = ""
         self.sweep()
 
+    def touch(self, g):
+        """모둠이 마지막으로 보드를 움직인 시각."""
+        self.set_meta("act", dict(self.meta("act", {}), **{str(g): int(time.time())}))
+
     def log(self, who, what, cid=0, g=0, title=""):
         self.db.execute("INSERT INTO log(at,g,cid,t,who,what) VALUES(?,?,?,?,?,?)", (time.strftime("%Y-%m-%d %H:%M"), g, cid, title, who, what))
         self.db.execute("DELETE FROM log WHERE id<=(SELECT MAX(id) FROM log)-?", (MAX_LOG,))
@@ -485,6 +497,8 @@ class Board:
         card = self.file_card(who, cid)  # 올리는 동안 상태가 바뀌었을 수 있어 다시 확인한다.
         fid = part.stem
         card["files"].append(dict(id=fid, name=name, size=size, by=who["nick"]))
+        if who["role"] == "student":
+            self.touch(who["g"])
         self.log(who["nick"] or "선생님", f"파일을 올림: {name}", cid, self.db.execute("SELECT g FROM cards WHERE id=?", (cid,)).fetchone()[0], card["t"])
         self.db.execute("UPDATE cards SET body=? WHERE id=?", (json.dumps(card, ensure_ascii=False), cid))
         part.replace(self.files / fid)
@@ -516,6 +530,7 @@ class Board:
             out["students"] = [dict(id=i, g=g, nick=n, fb=json.loads(fb), pin=bool(pin)) for i, g, n, fb, pin in self.db.execute("SELECT id,g,nick,fb,pin FROM students ORDER BY g,nick")]
             out["trash"] = [dict(id=i, g=g, t=c["t"], files=len(c["files"]), **c.get("del", dict(by="", at=""))) for i, g, c in ((i, g, load_card(raw)) for i, g, raw in self.db.execute("SELECT id,g,body FROM cards WHERE gone=1 ORDER BY id DESC"))]
             out["log"] = [dict(at=at, g=g, id=cid, t=t, who=w, what=what) for at, g, cid, t, w, what in self.db.execute("SELECT at,g,cid,t,who,what FROM log ORDER BY id DESC LIMIT 200")]
+            out["act"], out["phrases"] = self.meta("act", {}), self.meta("phrases", PHRASES)
             out["backup"] = dict(at=self.saved_at, error=self.saved_error, temp=self.temp)
         else:
             row = self.db.execute("SELECT fb FROM students WHERE id=?", (who["sid"],)).fetchone()
@@ -561,6 +576,7 @@ class Board:
     def enter_student(self, g, nick, pin):
         if not isinstance(pin, str) or not re.fullmatch(r"[0-9]{4}", pin):
             raise Refuse(400, "개인 번호는 숫자 4자리로 적어 주세요.")
+        self.touch(g)  # 거절되면 함께 되돌려진다.
         row = self.db.execute("SELECT id,pin FROM students WHERE g=? AND nick=?", (g, nick)).fetchone()
         if row and row[1]:
             self.throttle("pin", row[0], 10)
@@ -605,11 +621,14 @@ class Board:
         if action == "leave":
             self.db.execute("DELETE FROM sessions WHERE token=?", (who["token"],))
             return
+        now = int(time.time())
+        if not teacher:
+            self.touch(who["g"])
         if action == "add":
             g = number(body, "g", 1, self.meta("groups")) if teacher else who["g"]
             title = text(body, "t", 60, True)
             return self.log(me, "카드를 추가함", self.add_card(g, title, who["nick"]), g, title)
-        if action in ("all", "code", "clear", "req", "drop", "fb", "review", "reopen", "sfb", "unsfb", "pin", "kick", "online", "offline", "extend", "url", "purge") and not teacher:
+        if action in ("all", "code", "clear", "req", "drop", "fb", "review", "reopen", "sfb", "unsfb", "pin", "kick", "online", "offline", "extend", "url", "purge", "phrase", "unphrase") and not teacher:
             raise Refuse(403, "선생님만 할 수 있어요.")
         if action in ("sfb", "unsfb", "pin", "kick"):
             return self.act_student(action, body)
@@ -630,6 +649,14 @@ class Board:
             for g in range(1, self.meta("groups") + 1):
                 self.add_card(g, title)
             return self.log(me, "모든 모둠에 카드를 추가함", title=title)
+        if action in ("phrase", "unphrase"):
+            line, lines = text(body, "text", 200, True), self.meta("phrases", PHRASES)
+            lines = [x for x in lines if x != line]
+            if action == "phrase":
+                if len(lines) >= MAX_PHRASES:
+                    raise Refuse(400, f"문구는 {MAX_PHRASES}개까지 저장할 수 있어요. 쓰지 않는 문구를 지워 주세요.")
+                lines.append(line)
+            return self.set_meta("phrases", lines)
         if action == "purge":
             self.db.execute("DELETE FROM cards WHERE gone=1")
             return self.log(me, "휴지통을 비움")
@@ -638,6 +665,7 @@ class Board:
                 self.db.execute("DELETE FROM cards")
                 self.db.execute("DELETE FROM students")
                 self.db.execute("DELETE FROM log")
+                self.set_meta("act", {})
             self.db.execute("DELETE FROM sessions WHERE role='student'")
             return self.new_code()
 
@@ -666,6 +694,7 @@ class Board:
                 raise Refuse(409, "다른 사람이 먼저 옮긴 카드예요. 지금 위치를 확인해 주세요.")
             what = f"{STAGES[card['st']]}에서 {STAGES[to]}(으)로 옮김"
             card["st"] = to
+            card["asked_at"] = now if to == 2 else 0
             card["again"] = ""
             if card["res"] == "ok":
                 card["res"] = ""  # 교사가 통과를 거둔 경우. 보완 필요는 다시 검토받을 때까지 남긴다.
@@ -677,7 +706,7 @@ class Board:
                 raise Refuse(400, "입력 형식이 맞지 않아요.")
             if res == "redo" and not note:
                 raise Refuse(400, "무엇을 보완하면 되는지 피드백에 적어 주세요.")
-            card["st"], card["res"], card["again"] = 3, res, ""
+            card["st"], card["res"], card["again"], card["asked_at"] = 3, res, "", 0
             what = "통과로 정함" if res == "ok" else "보완 필요로 정함"
             if note:
                 card["fb"] = (card["fb"] + [note])[-30:]
@@ -690,6 +719,7 @@ class Board:
             if teacher or card["st"] != 3 or card["res"] != "ok":
                 raise Refuse(409, "통과한 카드만 수정 요청을 보낼 수 있어요.")
             card["again"] = text(body, "text", 100)  # 빈 글이면 요청을 취소한다.
+            card["again_at"] = now if card["again"] else 0
             what = "수정을 요청함" if card["again"] else "수정 요청을 취소함"
         elif action == "reopen":
             if not card["again"]:
@@ -714,6 +744,10 @@ class Board:
                     raise Refuse(409, "그 사이 다른 사람이 같은 칸을 고쳤어요. 카드를 닫았다가 다시 열어 확인해 주세요.")
                 if card[key] != value:
                     what += (", " if what else "") + (f"담당을 {card[key] or '미정'}에서 {value or '미정'}(으)로 바꿈" if key == "who" else f"{FIELDS[key]} 고침")
+                if key == "stuck" and bool(card[key]) != bool(value):  # 글만 고치면 기다린 시간은 이어진다.
+                    card["stuck_at"] = now if value else 0
+                if key == "stuck" and card[key] != value:
+                    card["helped_at"] = 0  # 막힌 점을 고쳐 쓰면 다시 도움이 필요한 것으로 본다.
                 card[key] = value
         elif action == "step":
             i = number(body, "i", 0, max(len(card["steps"]) - 1, 0))
@@ -722,6 +756,7 @@ class Board:
             card["steps"][i]["ok"] = body.get("ok") is True
         elif action == "ask":
             if not card["req"]:
+                card["req_at"] = now
                 card["req"] = "\n".join(next(steps for pattern, steps in DRAFTS if re.search(pattern, card["t"])))
         elif action == "req":
             steps = [line.strip() for line in text(body, "text", 1000, True).splitlines() if line.strip()]
@@ -732,6 +767,8 @@ class Board:
             card["req"] = ""
         elif action == "fb":
             card["fb"] = (card["fb"] + [text(body, "text", 500, True)])[-30:]
+            if card["stuck"]:
+                card["helped_at"] = now
         else:
             raise Refuse(404, "없는 기능이에요.")
         self.db.execute("UPDATE cards SET body=? WHERE id=?", (json.dumps(card, ensure_ascii=False), cid))
@@ -757,7 +794,7 @@ class Board:
                     raw = json.dumps(data, ensure_ascii=False)
                     h = hashlib.sha256(raw.encode()).hexdigest()[:16]
                     if h != seen:
-                        return dict(data, v=v, h=h)
+                        return dict(data, v=v, h=h, now=int(time.time()))
                     left = end - time.time()
                     if left <= 0 or (not waiting and self.waiters >= MAX_WAITERS):
                         return dict(same=True)
@@ -817,7 +854,7 @@ class Handler(BaseHTTPRequestHandler):
         for key, value in {
             "Content-Type": kind + "; charset=utf-8", **({} if status == 304 else {"Content-Length": str(len(raw))}), "Cache-Control": "no-cache" if tag else "no-store",
             "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
-            "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+            "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
         }.items():
             self.send_header(key, value)
         if self.online:

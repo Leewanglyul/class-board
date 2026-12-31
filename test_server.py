@@ -431,6 +431,8 @@ class SharedBoard(unittest.TestCase):
         self.assertEqual(online.look(door), "good")
         self.assertEqual(online.look(main), "open")
         self.assertEqual(online.look("http://127.0.0.1:1"), "bad")
+        self.assertEqual(online.look(main + "/other"), "wrong")  # 404
+        self.assertEqual(online.look(door + "/other"), "bad")  # 503
         board.change(lambda: board.set_meta("url", door))
         self.ok("online", dict(hours=1), self.t)
         for _ in range(60):
@@ -479,6 +481,55 @@ class SharedBoard(unittest.TestCase):
             self.assertIn("토큰", self.state(self.t)["online"]["note"])
         finally:
             app.HOME = home
+
+    def test_waiting_times(self):
+        c = self.state(self.s1)["cards"][0]
+        cid, began = c["id"], int(time.time())
+        self.assertEqual((c["stuck_at"], c["asked_at"]), (0, 0))
+        self.ok("save", dict(id=cid, fields=dict(stuck="모르겠어요"), base=dict(stuck="")), self.s1)
+        at = self.card(self.t, cid)["stuck_at"]
+        self.assertGreaterEqual(at, began)
+        time.sleep(1.1)
+        self.ok("save", dict(id=cid, fields=dict(stuck="아직 모르겠어요"), base=dict(stuck="모르겠어요")), self.s1)
+        self.assertEqual(self.card(self.t, cid)["stuck_at"], at)  # 글만 고치면 처음 막힌 때부터 센다.
+        self.ok("fb", dict(id=cid, text="지도를 먼저 보세요"), self.t)
+        self.assertGreater(self.card(self.t, cid)["helped_at"], 0)
+        self.ok("save", dict(id=cid, fields=dict(stuck="그래도 모르겠어요"), base=dict(stuck="아직 모르겠어요")), self.s1)
+        self.assertEqual(self.card(self.t, cid)["helped_at"], 0)
+        self.ok("save", dict(id=cid, fields=dict(stuck=""), base=dict(stuck="그래도 모르겠어요")), self.s1)
+        self.assertEqual(self.card(self.t, cid)["stuck_at"], 0)
+        self.ok("move", {"id": cid, "from": 0, "st": 2}, self.s1)
+        self.assertGreater(self.card(self.t, cid)["asked_at"], at)
+        self.ok("review", dict(id=cid, res="ok", text=""), self.t)
+        self.assertEqual(self.card(self.t, cid)["asked_at"], 0)
+
+    def test_group_activity_is_for_teacher(self):
+        board = self.server.RequestHandlerClass.board
+        board.change(lambda: board.set_meta("act", {"1": 5, "2": 5}))
+        self.ok("add", dict(t="교사가 추가", g=1), self.t)
+        self.assertEqual(self.state(self.t)["act"], {"1": 5, "2": 5})  # 교사의 일은 모둠의 움직임이 아니다.
+        self.ok("add", dict(t="학생이 추가"), self.s1)
+        act = self.state(self.t)["act"]
+        self.assertGreater(act["1"], 5)
+        self.assertEqual(act["2"], 5)
+        self.no(400, "add", dict(t=""), self.s2)
+        self.assertEqual(self.state(self.t)["act"]["2"], 5)
+        self.assertFalse({"act", "phrases"} & set(self.state(self.s1)))
+
+    def test_saved_phrases(self):
+        self.no(403, "phrase", dict(text="x"), self.s1)
+        first = len(self.state(self.t)["phrases"])
+        for _ in range(2):  # 같은 문구는 한 번만 저장한다.
+            self.ok("phrase", dict(text="출처를 적어 주세요."), self.t)
+        self.assertEqual(len(self.state(self.t)["phrases"]), first + 1)
+        self.no(400, "phrase", dict(text="가" * 201), self.t)
+        for i in range(app.MAX_PHRASES - first - 1):
+            self.ok("phrase", dict(text=f"문구 {i}"), self.t)
+        self.no(400, "phrase", dict(text="하나 더"), self.t)
+        self.ok("unphrase", dict(text="출처를 적어 주세요."), self.t)
+        self.assertNotIn("출처를 적어 주세요.", self.state(self.t)["phrases"])
+        self.ok("clear", {}, self.t)  # 문구는 교사의 것이라 수업 자료를 지워도 남긴다.
+        self.assertEqual(len(self.state(self.t)["phrases"]), app.MAX_PHRASES - 1)
 
     def test_online_closes_by_itself(self):
         online = self.server.RequestHandlerClass.board.online

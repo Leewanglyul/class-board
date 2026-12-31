@@ -97,3 +97,9 @@ summary::before{content:'▸';margin-right:8px}details[open]>summary::before{con
 .warn{background:#b3261e;color:#fff;border-radius:12px;padding:12px 16px;margin-bottom:16px;font-weight:700}
 div.addr .row{margin-top:6px}.qr{justify-items:center;text-align:center}.qr>.row{width:100%;text-align:left}.qr svg{width:min(420px,100%,56dvh);border-radius:12px}.qr .addr{margin:0}
 .log li{padding:7px 0;border-top:1px solid var(--line);font-size:15px}
+.now{margin-bottom:28px}.now .sp{margin-bottom:6px}.now h2{margin:0}.now ul{margin-top:10px}
+.need{display:grid;grid-template-columns:104px minmax(0,1fr) auto;gap:4px 14px;align-items:center}.need .tag{justify-self:start;margin:0}.need p{margin:0}
+.chips button{font-size:14px;text-align:left;font-weight:400}
+.rvbar{background:var(--sun);color:#141a35;border-radius:12px;padding:8px 14px}.rvbar span{flex:1}
+.shot{width:100%;max-height:60dvh;object-fit:contain;border-radius:8px;background:var(--lane)}
+@media(max-width:600px){.need{grid-template-columns:minmax(0,1fr) auto}.need>div{grid-column:1/-1;grid-row:2}}
