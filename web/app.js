@@ -9,7 +9,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const tab={get:k=>{try{return sessionStorage.getItem(k)||''}catch{return ''}},set:(k,v)=>{try{v?sessionStorage.setItem(k,v):sessionStorage.removeItem(k)}catch{}}};
 /* S: 서버가 보낸 상태. U: 이 화면에만 있는 상태(d는 아직 보내지 않은 입력) */
 let S=null, info=null, token=tab.get('token'), tm, sending=false;
-const U={look:0,open:0,stu:0,by:'group',base:null,d:{},err:'',gone:0,sure:false};
+const U={look:0,open:0,stu:0,by:'group',qr:'',op:{},base:null,d:{},err:'',gone:0,sure:false};
 
 const teacher=()=>S?.role==='teacher';
 const card=i=>S.cards.find(c=>c.id===+i), of=g=>S.cards.filter(c=>c.g===g);
@@ -26,6 +26,8 @@ const fbDraft=c=>c.stuck?`막힌 부분을 알려 줘서 고마워요. '${c.t}'�
 const ART='<svg viewBox="0 0 300 140" aria-hidden="true"><path d="M60 80a75 62 0 0 1 150 0q-19-15-37 0-19-15-38 0-19-15-38 0-18-15-37 0z" fill="#ffd23f"/><path d="M135 78v42q0 14 13 14t13-14" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round"/><path d="M245 22q11 17 0 23-11-6 0-23z" fill="#fff"/></svg>';
 const size=n=>n<1048576?Math.max(1,Math.round(n/1024))+'KB':(n/1048576).toFixed(1)+'MB';
 const MAX=30*1048576, TYPES='.jpg,.jpeg,.png,.gif,.webp,.heic,.mp4,.mov,.mp3,.m4a,.pdf,.hwp,.hwpx,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.csv,.txt';
+const op=i=>`id="${i}"${U.op[i]?' open':''}`;
+const when=a=>a?`${date(a.slice(0,10))} ${a.slice(11)}`:'';
 const error=at=>U.err&&(!at||U.at===at)?`<p class="err" role="alert">${esc(U.err)}</p>`:'';
 
 const tag=c=>pass(c)?'<p class="tag ok">통과</p>'+(c.again?'<p class="tag">수정 요청 보냄</p>':''):redo(c)?'<p class="tag redo">보완 필요</p>':c.res!=='redo'?'':c.st===2?'<p class="tag">보완해서 다시 낸 과제</p>':'<p class="tag redo">보완하는 중</p>';
@@ -62,7 +64,7 @@ function door(){
   :'<main class="in"><p>처음 설정은 서버를 켠 컴퓨터에서 http://localhost 주소로 열어 주세요.</p></main>');
   if(T)return head('선생님 들어가기',esc(info.title),'')+`<main class="in"><form class="join" data-f="login"><label>교사 비밀번호 <input id="k-pass" type="password" maxlength="100" autocomplete="current-password" required></label>${error()}<button class="pri">들어가기</button><p><a href="#">학생으로 들어가기</a></p></form></main>`;
   if(!info.ready)return head('아직 준비 중이에요','선생님이 수업을 만들면 들어올 수 있어요.','')+'<main class="in"><p><a href="#teacher">선생님 화면 열기</a></p></main>';
-  return head('수업에 들어가기','선생님이 알려 준 수업 코드를 입력하세요. 실명 대신 별명을 써 주세요.','')+`<main class="in"><form class="join" data-f="join"><label>수업 코드 <input id="j-code" autocomplete="off" autocapitalize="characters" maxlength="20" required></label>
+  return head('수업에 들어가기','선생님이 알려 준 수업 코드를 입력하세요. 실명 대신 별명을 써 주세요.','')+`<main class="in"><form class="join" data-f="join"><label>수업 코드 <input id="j-code" autocomplete="off" autocapitalize="characters" maxlength="20" value="${esc((location.hash.match(/^#c=([A-Za-z0-9]{1,20})$/)||[])[1])}" required></label>
   <label>모둠 <select id="j-g">${groups(info.groups).map(g=>`<option value="${g}">${g}모둠</option>`).join('')}</select></label>
   <label>별명 <input id="j-nick" maxlength="10" autocomplete="off" required></label>
   <label>개인 번호 (숫자 4자리) <input id="j-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required></label><p class="meta">처음이면 새로 정하고 기억해 주세요. 다음에 같은 별명으로 들어올 때 필요해요. 생일이나 휴대폰 번호는 쓰지 마세요.</p>${error()}<button class="pri">들어가기</button>${info.online?'':'<p><a href="#teacher">선생님 화면 열기</a></p>'}</form></main>`;
@@ -73,10 +75,10 @@ function student(){
 }
 function onlineBox(){
   const o=S.online;
-  if(o.open)return `<section class="box net on"><h2>${o.url?'온라인 접속이 열려 있어요':'온라인 접속을 준비하고 있어요'}</h2>${o.url?`<p class="addr">온라인 학생 주소: <b>${esc(o.url)}</b></p>`:`<p>${esc(o.note)}</p>`}<p class="meta">${esc(o.until)}에 저절로 닫힙니다. 주소와 수업 코드를 아는 사람은 누구나 들어올 수 있으니 수업 학생에게만 알려 주세요.</p><div class="row"><button id="b-off" class="bad" data-a="offline">지금 닫기</button>${o.url?'<button id="b-copy" data-a="copy">주소 복사</button>':''}</div></section>`;
+  if(o.open)return `<section class="box net on"><h2>${o.url?'온라인 접속이 열려 있어요':'온라인 접속을 준비하고 있어요'}</h2>${o.url?`<p class="addr">온라인 학생 주소: <b>${esc(o.url)}</b></p>`:`<p>${esc(o.note)}</p>`}<p class="meta">${esc(o.until)}에 저절로 닫힙니다. 주소와 수업 코드를 아는 사람은 누구나 들어올 수 있으니 수업 학생에게만 알려 주세요.</p><div class="row"><button id="b-off" class="bad" data-a="offline">지금 닫기</button>${o.url?`<button id="b-copy" data-a="copy">주소 복사</button><button data-a="qr" data-i="${esc(o.url)}">QR 코드 크게 보기</button>`:''}</div></section>`;
   return `<section class="box net"><h2>온라인 접속 (시험 중)</h2><p>다른 네트워크에 있는 학생도 인터넷으로 들어올 수 있게 합니다. 정한 시간이 지나면 저절로 닫힙니다.</p>${o.note?`<p class="err" role="alert">${esc(o.note)}</p>`:''}
   ${o.ready?`<form class="row" data-f="online"><label class="when">여는 시간 <select id="o-h">${[1,2,3,4,6,8].map(h=>`<option value="${h}">${h}시간</option>`).join('')}</select></label><button class="pri">온라인 접속 열기</button></form>`:'<p class="meta">cloudflared 프로그램이 필요합니다. 사용안내의 온라인 접속 부분을 봐 주세요.</p>'}
-  <details id="o-d"${U.net?' open':''}><summary id="o-s">고정 주소 쓰기</summary><form data-f="url" class="fb"><label>미리 만들어 둔 Tunnel 주소 <input id="o-u" placeholder="https://board.example.com" maxlength="200" autocomplete="off" value="${esc(o.fixed)}"></label>${error('url')}<p class="meta">비워 두면 열 때마다 임시 주소를 새로 만듭니다.</p><div><button>주소 저장</button></div></form></details></section>`;
+  <details ${op('o-d')}><summary id="o-s">고정 주소 쓰기</summary><form data-f="url" class="fb"><label>미리 만들어 둔 Tunnel 주소 <input id="o-u" placeholder="https://board.example.com" maxlength="200" autocomplete="off" value="${esc(o.fixed)}"></label>${error('url')}<p class="meta">비워 두면 열 때마다 임시 주소를 새로 만듭니다.</p><div><button>주소 저장</button></div></form></details></section>`;
 }
 function teach(){
   if(U.look){const m=S.members[U.look]||[];
@@ -84,7 +86,8 @@ function teach(){
   const st=S.cards.filter(c=>c.stuck&&!pass(c)), rv=S.cards.filter(c=>c.st===2), rq=S.cards.filter(c=>c.req), ag=S.cards.filter(c=>c.again);
   const mini=(c,x,b)=>`<li class="card"><h3>${esc(c.t)}</h3><p class="meta">${c.g}모둠 ${esc(c.who)}</p>${x}<div class="row mv">${b}</div></li>`;
   return head(S.title,`막힌 과제 ${st.length}개, 검토 요청 ${rv.length}개, 수정 요청 ${ag.length}개가 있어요.`,`<div><p>수업 코드</p><span class="big">${esc(S.code)}</span></div>`)+`<main class="in">
-  <p class="addr">학생 접속 주소: ${S.urls.length?S.urls.map(u=>`<b>${esc(u)}</b>`).join(' 또는 '):'이 컴퓨터에서만 열려 있어요.'}</p>
+  ${S.backup.temp?'<p class="warn" role="alert">압축 파일 안에서 바로 실행하고 있어 수업 자료가 사라질 수 있어요. 보드를 끄고 data 폴더를 안전한 곳에 복사한 뒤, 압축을 모두 푼 폴더에서 다시 켜 주세요.</p>':''}${S.backup.error?'<p class="warn" role="alert">자동 백업을 하지 못했어요. 저장 공간이 남아 있는지 확인해 주세요.</p>':''}
+  <div class="addr">학생 접속 주소: ${S.urls.length?S.urls.map(u=>`<span class="row"><b>${esc(u)}</b><button data-a="qr" data-i="${esc(u)}">QR 코드 크게 보기</button></span>`).join(''):'이 컴퓨터에서만 열려 있어요.'}</div>
   ${onlineBox()}
   <section><div class="row sp"><div class="row"><h2>진행 상황</h2><button id="b-g" data-a="by" data-i="group" aria-pressed="${U.by==='group'}">모둠별</button><button id="b-s" data-a="by" data-i="student" aria-pressed="${U.by==='student'}">학생별</button></div><div class="row">${back()}<button id="b-leave" data-a="leave">로그아웃</button></div></div>
   <div class="row key">${K.map(k=>`<span><i class="${k[0]}"></i>${k[1]}</span>`).join('')}</div>
@@ -93,7 +96,9 @@ function teach(){
   <section class="box"><h2>검토 요청</h2><ul>${ag.map(c=>mini(c,`<p class="tag">통과 후 수정 요청</p><p>${esc(c.again)}</p>`,`<button data-a="open" data-i="${c.id}">수정 요청 보기</button>`)).join('')}${rv.map(c=>mini(c,tag(c)+(c.link?`<p><a href="${esc(c.link)}" target="_blank" rel="noopener noreferrer">결과물 열기</a></p>`:'')+(c.files.length?`<p>첨부 파일 ${c.files.length}개</p>`:c.link?'':'<p>제출한 결과물 없음</p>'),`<button class="pri" data-a="open" data-i="${c.id}">검토하기</button>`)).join('')||(ag.length?'':'<li class="empty">기다리는 검토 요청이 없어요.</li>')}</ul></section>
   <section class="box"><h2>단계 초안 확인</h2><ul>${rq.map(c=>mini(c,'<p>과제를 단계로 나누는 도움을 요청했어요.</p>',`<button data-a="open" data-i="${c.id}">초안 확인하기</button>`)).join('')||'<li class="empty">확인할 초안이 없어요.</li>'}</ul></section></div>
   <section><h2>모든 모둠에 과제 추가</h2><form class="row add" data-f="all"><input id="t-all" aria-label="모든 모둠에 줄 과제 이름" placeholder="예: 활동 소감 쓰기" maxlength="60" autocomplete="off" required><button class="pri">${S.groups}개 모둠에 추가</button></form></section>
-  <section><h2>수업 관리</h2><p>새 코드를 만들면 들어와 있는 학생이 모두 나가고, 새 코드로 다시 들어와야 합니다. 보드 내용은 남습니다.</p><div class="row"><button id="b-code" data-a="code">새 수업 코드 만들기</button>${U.sure&&!U.stu?'<button id="b-clear2" class="bad" data-a="clear">카드, 파일, 별명을 모두 지우기 (되돌릴 수 없음)</button><button id="b-no" data-a="unsure">취소</button>':'<button id="b-clear" data-a="sure">수업 자료 모두 지우기</button>'}</div></section></main>`;
+  <section><h2>휴지통과 변경 기록</h2><details ${op('h-t')}><summary id="s-t">휴지통 ${S.trash.length}개</summary>${S.trash.length?`<p class="meta">지운 카드는 선생님이 휴지통을 비울 때까지 첨부 파일과 함께 남아 있습니다.</p><ul>${S.trash.map(c=>`<li class="card file"><span>${esc(c.t)}<br><span class="meta">${c.g}모둠${c.by?`, ${esc(c.by)}이(가) ${when(c.at)}에 지움`:''}${c.files?`, 첨부 파일 ${c.files}개`:''}</span></span><button data-a="untrash" data-i="${c.id}" aria-label="${esc(c.t)} 되살리기">되살리기</button></li>`).join('')}</ul><div class="row">${U.sure==='t'?'<button id="b-purge2" class="bad" data-a="purge">지운 카드와 파일을 완전히 지우기 (되돌릴 수 없음)</button><button data-a="unsure" data-i="t">취소</button>':'<button id="b-purge" data-a="sure" data-i="t">휴지통 비우기</button>'}</div>`:'<p class="empty">지운 카드가 없어요.</p>'}</details>
+  <details ${op('h-l')}><summary id="s-l">최근 변경 기록</summary>${S.log.length?`<p class="meta">최근 ${S.log.length}개를 보여 줍니다. 학생에게는 보이지 않습니다.</p><ul class="log">${S.log.map(logRow).join('')}</ul>`:'<p class="empty">아직 기록이 없어요.</p>'}</details></section>
+  <section><h2>수업 관리</h2>${S.backup.at?`<p class="meta">마지막 자동 백업: ${when(S.backup.at)}</p>`:''}<p>새 코드를 만들면 들어와 있는 학생이 모두 나가고, 새 코드로 다시 들어와야 합니다. 보드 내용은 남습니다.</p><div class="row"><button id="b-code" data-a="code">새 수업 코드 만들기</button>${U.sure===true&&!U.stu?'<button id="b-clear2" class="bad" data-a="clear">카드, 파일, 별명, 기록, 백업을 모두 지우기 (되돌릴 수 없음)</button><button id="b-no" data-a="unsure">취소</button>':'<button id="b-clear" data-a="sure">수업 자료 모두 지우기</button>'}</div></section></main>`;
 }
 /* 지금 고칠 수 있는지, 고치려면 무엇을 해야 하는지 알려 준다. */
 function state(c){
@@ -104,6 +109,11 @@ function state(c){
   if(!pass(c))return '';
   return c.again?`<section class="pane"><h3>수정 요청을 보냈어요</h3><p>${esc(c.again)}</p><p class="meta">선생님이 허락하면 작업 중으로 돌아가요.</p><div><button data-a="unask" data-i="${c.id}">수정 요청 취소</button></div></section>`
   :`<form class="pane" data-f="again"><h3>통과한 과제를 고치고 싶나요?</h3><label>고치고 싶은 까닭 <input id="g-t" maxlength="100" autocomplete="off" required></label><p class="meta">선생님이 허락하면 다시 고칠 수 있어요.</p>${error('again')}<div><button class="pri">수정 요청 보내기</button></div></form>`;
+}
+const logRow=l=>`<li><span class="meta">${when(l.at)}${l.g?`, ${l.g}모둠`:''}</span> <b>${esc(l.who)}</b> ${esc(l.what)}${l.t?` <span class="meta">(${esc(l.t)})</span>`:''}</li>`;
+function qrBox(u){
+  const m=qrMatrix(`${u}/#c=${S.code}`), n=m?m.length+8:0;
+  return `<div class="dlg qr"><div class="row"><h2 id="dt">휴대폰으로 들어오기</h2><button data-a="close" id="d-x">닫기</button></div>${m?`<svg viewBox="0 0 ${n} ${n}" role="img" aria-label="학생 접속 QR 코드" shape-rendering="crispEdges"><path fill="#fff" d="M0 0h${n}v${n}H0z"/><path fill="#000" d="${m.map((r,y)=>r.map((b,x)=>b?`M${x+4} ${y+4}h1v1h-1z`:'').join('')).join('')}"/></svg>`:'<p>주소가 길어 QR 코드를 만들 수 없어요. 주소를 직접 알려 주세요.</p>'}<p class="addr"><b>${esc(u)}</b></p><p>수업 코드 <span class="big">${esc(S.code)}</span></p><p class="meta">QR 코드로 열면 수업 코드가 자동으로 들어갑니다. 새 수업 코드를 만들면 QR 코드도 바뀝니다.</p></div>`;
 }
 const count=(a,f)=>a.filter(f).length;
 const facts=a=>[`통과 ${count(a,pass)}/${a.length}`,...[['보완',c=>!pass(c)&&c.res==='redo'],['막힘',c=>c.stuck&&!pass(c)],['마감 지남',c=>!pass(c)&&c.due&&c.due<S.today]].filter(x=>count(a,x[1])).map(x=>`<span class="late">${x[0]} ${count(a,x[1])}</span>`)].join(', ');
@@ -137,23 +147,23 @@ function detail(c){
   ${!T&&!lock?`<section class="pane"><h3>단계 나누기 도우미</h3>${c.req?'<p>선생님이 도움말을 확인하고 있어요. 확인이 끝나면 여기에 단계가 나타나요.</p>':`<p>과제가 크게 느껴지면 작은 단계로 나누는 도움을 받을 수 있어요. 선생님이 먼저 확인해요.</p><div><button data-a="ask" data-i="${c.id}">단계 나누기 요청</button></div>`}</section>`:''}
   ${T&&c.req?`<form class="pane" data-f="req"><h3>단계 초안</h3><p class="meta">아직 학생에게 보이지 않아요. 한 줄이 한 단계입니다. 실제 AI가 아닌 예시 문구입니다.</p><textarea id="r-t" rows="5" maxlength="1000" aria-label="단계 초안" required>${esc(c.req)}</textarea><div class="row"><button class="pri">학생에게 보내기</button><button type="button" data-a="drop" data-i="${c.id}">보내지 않기</button></div></form>`:''}
   <section class="pane"><h3>선생님 피드백</h3>${c.fb.length?`<ul>${c.fb.map(f=>`<li class="card">${esc(f)}</li>`).join('')}</ul>`:'<p class="meta">아직 피드백이 없어요.</p>'}
-  ${T?`<form data-f="fb" class="fb">${c.st===2?'<p>결과물을 보고 결과를 정해 주세요. 보완 필요를 고를 때는 피드백을 꼭 적어야 합니다.</p>':''}<textarea id="f-t" maxlength="500" aria-label="피드백 내용" placeholder="학생에게 보낼 피드백" required></textarea>${error('fb')}<div class="row">${c.st===2?'<button class="pri" name="ok" formnovalidate>통과</button><button name="redo">보완 필요</button><button>피드백만 보내기</button>':'<button class="pri">피드백 보내기</button>'}<button type="button" data-a="fbai" data-i="${c.id}">예시 문구 넣기</button></div></form>`:''}</section></div>`;
+  ${T?`<form data-f="fb" class="fb">${c.st===2?'<p>결과물을 보고 결과를 정해 주세요. 보완 필요를 고를 때는 피드백을 꼭 적어야 합니다.</p>':''}<textarea id="f-t" maxlength="500" aria-label="피드백 내용" placeholder="학생에게 보낼 피드백" required></textarea>${error('fb')}<div class="row">${c.st===2?'<button class="pri" name="ok" formnovalidate>통과</button><button name="redo">보완 필요</button><button>피드백만 보내기</button>':'<button class="pri">피드백 보내기</button>'}<button type="button" data-a="fbai" data-i="${c.id}">예시 문구 넣기</button></div></form>`:''}</section>${T&&S.log.some(l=>l.id===c.id)?`<section class="pane"><details ${op('h-c')}><summary id="s-c">이 카드의 변경 기록</summary><ul class="log">${S.log.filter(l=>l.id===c.id).map(logRow).join('')}</ul></details></section>`:''}</div>`;
 }
 function draw(){
   const f=document.activeElement, id=f?.id, sel=f?.dataset?.a&&`[data-a="${f.dataset.a}"][data-i="${f.dataset.i}"]`;
   let a=null,b=null;try{a=f.selectionStart;b=f.selectionEnd}catch{}
   $('app').innerHTML=!S?door():teacher()?teach():student();
   document.title=S?S.title+' 보드':'모둠 프로젝트 보드';
-  const D=$('dlg'), c=S&&U.open&&card(U.open), s=!c&&teacher()&&U.stu&&S.students.find(x=>x.id===U.stu), y=D.scrollTop;
+  const D=$('dlg'), c=S&&U.open&&card(U.open), s=!c&&teacher()&&U.stu&&S.students.find(x=>x.id===U.stu), q=!c&&!s&&teacher()&&U.qr, y=D.scrollTop;
   if(U.open&&!c&&S)say('이 카드를 다른 사람이 지웠어요.');
-  if(c||s){D.innerHTML=c?detail(c):person(s);if(!D.open)D.showModal();D.scrollTop=y}else{shut();if(D.open)D.close();D.innerHTML=''}
+  if(c||s||q){D.innerHTML=c?detail(c):s?person(s):qrBox(q);if(!D.open)D.showModal();D.scrollTop=y}else{shut();if(D.open)D.close();D.innerHTML=''}
   for(const k in U.d){const e=$(k);if(e)e.type==='checkbox'?e.checked=U.d[k]:e.value=U.d[k]}
-  const r=c||s?D:document, to=(id&&$(id))||(sel&&r.querySelector(sel));
+  const r=c||s||q?D:document, to=(id&&$(id))||(sel&&r.querySelector(sel));
   if(to&&r.contains(to)){to.focus({preventScroll:true});if(a!=null)try{to.setSelectionRange(a,b)}catch{}}
   dirty=false;
 }
 const clear=p=>{for(const k in U.d)if(k.startsWith(p))delete U.d[k]};
-function shut(){U.open=0;U.stu=0;U.base=null;if(S)U.err='';['c-','r-','f-','g-','p-'].forEach(clear)}
+function shut(){U.open=0;U.stu=0;U.qr='';U.base=null;if(S)U.err='';['c-','r-','f-','g-','p-'].forEach(clear)}
 
 /* ---- 서버와 주고받기 ---- */
 async function api(path,body){
@@ -231,6 +241,9 @@ const A={
   open(i){shut();U.open=+i;const c=card(i);U.base=c&&{t:c.t,who:c.who,due:c.due,link:c.link,stuck:c.stuck};draw()},
   close(){shut();U.sure=false;draw()},
   by(i){U.by=i;draw()},
+  qr(i){shut();U.qr=i;draw()},
+  untrash(i){return send('restore',{id:+i},()=>{if(U.gone===+i)U.gone=0;say('카드를 되살렸어요.')})},
+  purge(){return send('purge',{},()=>{U.sure=false;U.gone=0;say('휴지통을 비웠어요.')})},
   offline(){return send('offline',{},()=>say('온라인 접속을 닫았어요.'))},
   copy(){navigator.clipboard?.writeText(S.online.url).then(()=>say('주소를 복사했어요.'),()=>say('복사하지 못했어요. 주소를 직접 선택해 주세요.'))},
   stu(i){shut();U.sure=false;U.stu=+i;draw()},
@@ -256,7 +269,7 @@ const A={
   fbai(i){U.d['f-t']=fbDraft(card(i));draw()},
   leave(){return send('leave',{},()=>{out();info=null})},
   code(){return send('code',{},()=>say('새 수업 코드를 만들었어요.'))},
-  sure(){U.sure=true;draw()}, unsure(){U.sure=false;draw()},
+  sure(i){U.sure=i||true;draw()}, unsure(){U.sure=false;draw()},
   clear(){return send('clear',{},()=>{U.sure=false;U.gone=0;say('수업 자료를 모두 지웠어요.')})}
 };
 const F={
@@ -304,6 +317,6 @@ async function loop(){
 }
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!sending)pull().then(()=>{if(dirty&&!busy())draw()}).catch(()=>{})});
 // 화면을 다시 그려도 펼친 상태를 지킨다.
-document.addEventListener('toggle',e=>{if(e.target.id==='o-d'&&e.target.isConnected)U.net=e.target.open},true);
+document.addEventListener('toggle',e=>{if(e.target.id&&e.target.isConnected)U.op[e.target.id]=e.target.open},true);
 loop();
 }

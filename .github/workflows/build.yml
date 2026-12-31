@@ -28,8 +28,9 @@ jobs:
           $p = Start-Process dist/ClassBoard.exe -ArgumentList '--no-open','--host','127.0.0.1','--port','8012','--data',"$env:RUNNER_TEMP/data" -PassThru
           $info = Invoke-RestMethod http://127.0.0.1:8012/api/info -MaximumRetryCount 15 -RetryIntervalSec 2
           $page = Invoke-WebRequest http://127.0.0.1:8012/app.js
+          $qr = Invoke-WebRequest http://127.0.0.1:8012/qr.js
           taskkill /F /T /PID $p.Id
-          if ($info.ready -ne $false -or $page.StatusCode -ne 200) { throw 'exe check failed' }
+          if ($info.ready -ne $false -or $page.StatusCode -ne 200 -or $qr.StatusCode -ne 200) { throw 'exe check failed' }
           exit 0
       - name: Package
         run: |

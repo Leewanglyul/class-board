@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import date, timedelta
@@ -24,7 +25,7 @@ FROZEN = getattr(sys, "frozen", False)  # PyInstaller로 묶은 exe인지
 # exe일 때 화면 파일은 exe 안에서 읽고, 수업 자료는 exe 옆의 data 폴더에 둔다.
 WEB = Path(sys._MEIPASS if FROZEN else Path(__file__).resolve().parent) / "web"
 HOME = Path(sys.executable if FROZEN else __file__).resolve().parent
-FILES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"), "/style.css": ("style.css", "text/css")}
+FILES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"), "/qr.js": ("qr.js", "text/javascript"), "/style.css": ("style.css", "text/css")}
 LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 SAMPLE = ["조사할 골목 정하기", "빗물받이 위치 조사하기", "빗물 지도 밑그림 그리기", "개선 아이디어 세 가지 쓰기", "발표 자료 만들기"]
 # 실제 AI 대신 낱말에 맞춰 고르는 예시 문구
@@ -37,6 +38,10 @@ DRAFTS = [
 ]
 MAX_CARDS = 1000
 MAX_STUDENTS = 500
+MAX_LOG = 500
+KEEP = 7  # 남겨 두는 자동 백업 수
+STAGES = ("할 일", "작업 중", "검토 요청", "검토 결과")
+FIELDS = dict(t="과제 이름", who="담당", due="마감일", link="결과물 링크", stuck="막힌 점")
 MAX_FILE = 30 * 1024 * 1024
 MAX_FILES = 5  # 카드 한 장에 붙일 수 있는 수
 MAX_TOTAL = 3 * 1024**3
@@ -220,6 +225,9 @@ class Board:
     def __init__(self, folder):
         folder.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self.backups = folder / "backup"
+        self.backups.mkdir(exist_ok=True)
+        self.bring_back(folder)
         self.db = sqlite3.connect(folder / "board.sqlite", check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA secure_delete=ON")  # 지운 별명과 카드가 파일에 남지 않게 한다.
@@ -229,6 +237,7 @@ class Board:
             "CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, role TEXT NOT NULL, g INTEGER NOT NULL, nick TEXT NOT NULL);"
             # pin이 비어 있으면 다음에 들어올 때 새 개인 번호를 정한다. fb는 본인과 교사만 본다.
             "CREATE TABLE IF NOT EXISTS students(id INTEGER PRIMARY KEY AUTOINCREMENT, g INTEGER NOT NULL, nick TEXT NOT NULL, pin TEXT NOT NULL, fb TEXT NOT NULL DEFAULT '[]', UNIQUE(g,nick));"
+            "CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, g INTEGER NOT NULL, cid INTEGER NOT NULL, t TEXT NOT NULL, who TEXT NOT NULL, what TEXT NOT NULL);"
         )
         if "sid" not in [c[1] for c in self.db.execute("PRAGMA table_info(sessions)")]:
             # v0.2.0까지는 개인 번호가 없었으므로 학생은 한 번 다시 들어와야 한다.
@@ -243,6 +252,77 @@ class Board:
         for left in self.files.glob("*.part"):
             left.unlink(missing_ok=True)
         self.sweep()
+        self.saved, self.saved_at, self.saved_error, self.temp = None, "", False, False
+
+    # ---- 백업 ----
+    def bring_back(self, folder):
+        """data 폴더에 restore.sqlite가 있으면 그 자료로 바꾼다. 쓰던 자료는 백업 폴더에 남긴다."""
+        source, now = folder / "restore.sqlite", folder / "board.sqlite"
+        if not source.exists():
+            return
+        db = sqlite3.connect(source)
+        try:
+            good = db.execute("PRAGMA quick_check").fetchone()[0] == "ok" and db.execute("SELECT 1 FROM meta WHERE k='password'").fetchone()
+        except sqlite3.Error:
+            good = False
+        finally:
+            db.close()
+        if not good:
+            raise sqlite3.DatabaseError("restore.sqlite가 수업 보드의 백업 파일이 아닙니다. 이 파일을 data 폴더에서 빼고 다시 켜세요.")
+        if now.exists():
+            kept = self.backups / "before-restore.sqlite"
+            fresh = kept.with_suffix(".part")
+            fresh.unlink(missing_ok=True)
+            db = sqlite3.connect(now)
+            try:
+                db.execute("VACUUM INTO ?", (str(fresh),))
+            except sqlite3.Error:
+                fresh.unlink(missing_ok=True)  # 망가진 자료는 옮기지 못하므로 원본을 그대로 남긴다.
+            finally:
+                db.close()
+            if fresh.exists():
+                now.unlink()  # 다른 보드가 쓰고 있으면 여기서 멈추고 아무것도 바꾸지 않는다.
+                fresh.replace(kept)
+            else:
+                now.replace(folder / f"broken-{int(time.time())}.sqlite")
+            for tail in ("-wal", "-shm"):
+                Path(str(now) + tail).unlink(missing_ok=True)
+        source.replace(now)
+
+    def backup(self):
+        """바뀐 것이 있으면 오늘 백업을 새로 쓴다. 첨부 파일은 넣지 않는다."""
+        with self.lock:
+            if self.saved == self.version or not self.meta("password"):
+                return
+            part = self.backups / "new.part"
+            try:
+                part.unlink(missing_ok=True)
+                self.db.execute("VACUUM INTO ?", (str(part),))
+                part.replace(self.backups / f"board-{date.today().isoformat()}.sqlite")
+                for old in sorted(self.backups.glob("board-*.sqlite"))[:-KEEP]:
+                    old.unlink()
+                self.saved_at, self.saved_error = time.strftime("%Y-%m-%d %H:%M"), False
+            except (OSError, sqlite3.Error):
+                self.saved_error = True
+            self.version += 1
+            self.saved = self.version
+
+    def backup_often(self):
+        while True:
+            self.backup()
+            time.sleep(600)
+
+    def wipe(self):
+        """모두 지울 때 백업과 저장 기록에도 남지 않게 한다."""
+        for path in self.backups.iterdir():
+            path.unlink(missing_ok=True)
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.saved_at = ""
+        self.sweep()
+
+    def log(self, who, what, cid=0, g=0, title=""):
+        self.db.execute("INSERT INTO log(at,g,cid,t,who,what) VALUES(?,?,?,?,?,?)", (time.strftime("%Y-%m-%d %H:%M"), g, cid, title, who, what))
+        self.db.execute("DELETE FROM log WHERE id<=(SELECT MAX(id) FROM log)-?", (MAX_LOG,))
 
     # ---- 저장소 ----
     def meta(self, key, default=None):
@@ -254,9 +334,9 @@ class Board:
 
     def add_card(self, g, title, who="", days=7):
         if self.db.execute("SELECT COUNT(*) FROM cards").fetchone()[0] >= MAX_CARDS:
-            raise Refuse(400, "카드가 너무 많아요. 선생님에게 알려 주세요.")
+            raise Refuse(400, "카드가 너무 많아요. 선생님이 휴지통을 비우면 더 만들 수 있어요.")
         body = dict(t=title, who=who, st=0, due=(date.today() + timedelta(days=days)).isoformat(), link="", stuck="", res="", again="", files=[], fb=[], steps=[], req="")
-        self.db.execute("INSERT INTO cards(g,body) VALUES(?,?)", (g, json.dumps(body, ensure_ascii=False)))
+        return self.db.execute("INSERT INTO cards(g,body) VALUES(?,?)", (g, json.dumps(body, ensure_ascii=False))).lastrowid
 
     def new_session(self, role, g=0, nick="", sid=0):
         token = secrets.token_urlsafe(32)
@@ -289,7 +369,17 @@ class Board:
     # ---- 첨부 파일 ----
     def sweep(self):
         """어느 카드에도 없는 파일을 디스크에서 지운다."""
-        used = {f["id"] for (raw,) in self.db.execute("SELECT body FROM cards") for f in load_card(raw)["files"]}
+        rows = self.db.execute("SELECT body FROM cards").fetchall()
+        kept = self.backups / "before-restore.sqlite"
+        if kept.exists():  # 백업을 잘못 골랐을 때 돌아갈 수 있게 그 자료의 파일도 남긴다.
+            db = sqlite3.connect(kept)
+            try:
+                rows += db.execute("SELECT body FROM cards").fetchall()
+            except sqlite3.Error:
+                return
+            finally:
+                db.close()
+        used = {f["id"] for (raw,) in rows for f in load_card(raw)["files"]}
         for path in self.files.iterdir():
             if path.suffix != ".part" and path.name not in used:
                 try:
@@ -311,6 +401,7 @@ class Board:
         card = self.file_card(who, cid)  # 올리는 동안 상태가 바뀌었을 수 있어 다시 확인한다.
         fid = part.stem
         card["files"].append(dict(id=fid, name=name, size=size, by=who["nick"]))
+        self.log(who["nick"] or "선생님", f"파일을 올림: {name}", cid, self.db.execute("SELECT g FROM cards WHERE id=?", (cid,)).fetchone()[0], card["t"])
         self.db.execute("UPDATE cards SET body=? WHERE id=?", (json.dumps(card, ensure_ascii=False), cid))
         part.replace(self.files / fid)
 
@@ -339,6 +430,9 @@ class Board:
         if teacher:
             out.update(code=self.meta("code"), urls=self.urls, online=self.online.state(self.meta("url", "")))
             out["students"] = [dict(id=i, g=g, nick=n, fb=json.loads(fb), pin=bool(pin)) for i, g, n, fb, pin in self.db.execute("SELECT id,g,nick,fb,pin FROM students ORDER BY g,nick")]
+            out["trash"] = [dict(id=i, g=g, t=c["t"], files=len(c["files"]), **c.get("del", dict(by="", at=""))) for i, g, c in ((i, g, load_card(raw)) for i, g, raw in self.db.execute("SELECT id,g,body FROM cards WHERE gone=1 ORDER BY id DESC"))]
+            out["log"] = [dict(at=at, g=g, id=cid, t=t, who=w, what=what) for at, g, cid, t, w, what in self.db.execute("SELECT at,g,cid,t,who,what FROM log ORDER BY id DESC LIMIT 200")]
+            out["backup"] = dict(at=self.saved_at, error=self.saved_error, temp=self.temp)
         else:
             row = self.db.execute("SELECT fb FROM students WHERE id=?", (who["sid"],)).fetchone()
             out["fb"] = json.loads(row[0]) if row else []
@@ -423,13 +517,15 @@ class Board:
     # ---- 보드 바꾸기 ----
     def act(self, action, body, who):
         teacher = who["role"] == "teacher"
+        me = "선생님" if teacher else who["nick"]
         if action == "leave":
             self.db.execute("DELETE FROM sessions WHERE token=?", (who["token"],))
             return
         if action == "add":
             g = number(body, "g", 1, self.meta("groups")) if teacher else who["g"]
-            return self.add_card(g, text(body, "t", 60, True), who["nick"])
-        if action in ("all", "code", "clear", "req", "drop", "fb", "review", "reopen", "sfb", "unsfb", "pin", "kick", "online", "offline", "url") and not teacher:
+            title = text(body, "t", 60, True)
+            return self.log(me, "카드를 추가함", self.add_card(g, title, who["nick"]), g, title)
+        if action in ("all", "code", "clear", "req", "drop", "fb", "review", "reopen", "sfb", "unsfb", "pin", "kick", "online", "offline", "url", "purge") and not teacher:
             raise Refuse(403, "선생님만 할 수 있어요.")
         if action in ("sfb", "unsfb", "pin", "kick"):
             return self.act_student(action, body)
@@ -447,11 +543,15 @@ class Board:
             title = text(body, "t", 60, True)
             for g in range(1, self.meta("groups") + 1):
                 self.add_card(g, title)
-            return
+            return self.log(me, "모든 모둠에 카드를 추가함", title=title)
+        if action == "purge":
+            self.db.execute("DELETE FROM cards WHERE gone=1")
+            return self.log(me, "휴지통을 비움")
         if action in ("code", "clear"):
             if action == "clear":
                 self.db.execute("DELETE FROM cards")
                 self.db.execute("DELETE FROM students")
+                self.db.execute("DELETE FROM log")
             self.db.execute("DELETE FROM sessions WHERE role='student'")
             return self.new_code()
 
@@ -463,14 +563,22 @@ class Board:
         check_editable(card, teacher, action, body.get("st"))
 
         if action in ("del", "restore"):
-            self.db.execute("UPDATE cards SET gone=? WHERE id=?", (int(action == "del"), cid))
-            return
+            if action == "del":
+                card["del"] = dict(by=me, at=time.strftime("%Y-%m-%d %H:%M"))
+            elif not teacher and card.get("del", {}).get("by") != me:
+                raise Refuse(403, "다른 사람이 지운 카드는 선생님만 되살릴 수 있어요.")
+            else:
+                card.pop("del", None)
+            self.db.execute("UPDATE cards SET gone=?, body=? WHERE id=?", (int(action == "del"), json.dumps(card, ensure_ascii=False), cid))
+            return self.log(me, "카드를 지움" if action == "del" else "카드를 되살림", cid, row[0], card["t"])
+        what = ""
         if action == "move":
             to = number(body, "st", 0, 3)
             if to == 3:
                 raise Refuse(403, "검토 결과는 선생님이 통과나 보완 필요를 정하면 나타나요.")
             if card["st"] != number(body, "from", 0, 3):
                 raise Refuse(409, "다른 사람이 먼저 옮긴 카드예요. 지금 위치를 확인해 주세요.")
+            what = f"{STAGES[card['st']]}에서 {STAGES[to]}(으)로 옮김"
             card["st"] = to
             card["again"] = ""
             if card["res"] == "ok":
@@ -484,20 +592,24 @@ class Board:
             if res == "redo" and not note:
                 raise Refuse(400, "무엇을 보완하면 되는지 피드백에 적어 주세요.")
             card["st"], card["res"], card["again"] = 3, res, ""
+            what = "통과로 정함" if res == "ok" else "보완 필요로 정함"
             if note:
                 card["fb"] = (card["fb"] + [note])[-30:]
             if res == "ok":
                 card["stuck"] = card["req"] = ""
         elif action == "unfile":
+            what = "".join(f"파일을 지움: {f['name']}" for f in card["files"] if f["id"] == body.get("file"))
             card["files"] = [f for f in card["files"] if f["id"] != body.get("file")]
         elif action == "again":
             if teacher or card["st"] != 3 or card["res"] != "ok":
                 raise Refuse(409, "통과한 카드만 수정 요청을 보낼 수 있어요.")
             card["again"] = text(body, "text", 100)  # 빈 글이면 요청을 취소한다.
+            what = "수정을 요청함" if card["again"] else "수정 요청을 취소함"
         elif action == "reopen":
             if not card["again"]:
                 raise Refuse(409, "학생이 수정 요청을 취소했거나 이미 처리했어요.")
             card["again"] = ""
+            what = "수정을 허락함" if body.get("ok") is True else "통과를 유지함"
             if body.get("ok") is True:
                 card["st"], card["res"] = 1, ""
         elif action == "save":
@@ -514,6 +626,8 @@ class Board:
                     check_due(value)
                 if card[key] not in (base.get(key), value):
                     raise Refuse(409, "그 사이 다른 사람이 같은 칸을 고쳤어요. 카드를 닫았다가 다시 열어 확인해 주세요.")
+                if card[key] != value:
+                    what += (", " if what else "") + (f"담당을 {card[key] or '미정'}에서 {value or '미정'}(으)로 바꿈" if key == "who" else f"{FIELDS[key]} 고침")
                 card[key] = value
         elif action == "step":
             i = number(body, "i", 0, max(len(card["steps"]) - 1, 0))
@@ -535,6 +649,8 @@ class Board:
         else:
             raise Refuse(404, "없는 기능이에요.")
         self.db.execute("UPDATE cards SET body=? WHERE id=?", (json.dumps(card, ensure_ascii=False), cid))
+        if what:
+            self.log(me, what, cid, row[0], card["t"])
 
     def change(self, work):
         """한 번에 하나씩 처리하고, 중간에 실패하면 전부 되돌린다."""
@@ -693,9 +809,9 @@ class Handler(BaseHTTPRequestHandler):
                 token = board.change(lambda: board.enter(action, body, self.address(), self.local()))
                 return self.reply(200, dict(token=token))
             board.change(lambda: board.act(action, body, self.who()))
-            if action in ("unfile", "clear"):
+            if action in ("unfile", "purge", "clear"):
                 with board.lock:
-                    board.sweep()
+                    board.wipe() if action == "clear" else board.sweep()
             self.reply(200, dict(ok=True))
         except Refuse as e:
             self.reply(e.status, dict(error=e.message))
@@ -734,6 +850,28 @@ def make_server(host, port, folder, online_port=0):
     return server
 
 
+def in_temp(folder):
+    """압축 프로그램 안에서 바로 실행하면 임시 폴더에 풀려, 자료가 곧 지워질 수 있다."""
+    return folder.is_relative_to(Path(tempfile.gettempdir()).resolve())
+
+
+def stay_awake():
+    """보드가 켜져 있는 동안 컴퓨터가 저절로 절전에 들어가지 않게 한다. 화면은 꺼질 수 있다."""
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
+
+
+def give_up(message):
+    print(message, flush=True)
+    if FROZEN and sys.stdin and sys.stdin.isatty():
+        try:
+            input("Enter를 누르면 닫힙니다.")
+        except EOFError:
+            pass
+    raise SystemExit(1)
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         if stream:
@@ -745,19 +883,20 @@ def main():
     p.add_argument("--data", default=str(HOME / "data"))
     p.add_argument("--open", action=argparse.BooleanOptionalAction, default=FROZEN, help="브라우저에서 교사 화면 열기")
     a = p.parse_args()
+    temp = FROZEN and Path(a.data) == HOME / "data" and in_temp(HOME)
+    if temp and not (HOME / "data" / "board.sqlite").exists():
+        give_up("압축 파일 안에서 바로 실행하면 수업 자료가 사라질 수 있어 켜지 않았습니다.\n압축을 문서 같은 폴더에 모두 푼 다음, 그 폴더의 ClassBoard.exe를 실행하세요.")
     try:
         server = make_server(a.host, a.port, a.data, a.online_port)
     except (OSError, sqlite3.Error) as e:
-        print(f"수업 보드를 켜지 못했습니다. 이미 켜져 있는지, 이 폴더에 저장할 수 있는지 확인하세요.\n({e})", flush=True)
-        if FROZEN and sys.stdin and sys.stdin.isatty():
-            try:
-                input("Enter를 누르면 닫힙니다.")
-            except EOFError:
-                pass
-        raise SystemExit(1) from None
+        give_up(f"수업 보드를 켜지 못했습니다. 이미 켜져 있는지, 이 폴더에 저장할 수 있는지 확인하세요.\n({e})")
+    board = server.RequestHandlerClass.board
+    board.temp = temp
+    threading.Thread(target=board.backup_often, daemon=True).start()
+    stay_awake()
     port = server.server_address[1]
     print(f"선생님 화면: http://localhost:{port}/#teacher", flush=True)
-    for url in server.RequestHandlerClass.board.urls:
+    for url in board.urls:
         print(f"학생 주소:   {url}", flush=True)
     print("이 창을 닫으면 수업 보드가 꺼집니다.", flush=True)
     if a.open:
@@ -768,7 +907,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        server.RequestHandlerClass.board.online.close()
+        board.online.close()
+        board.backup()
 
 
 if __name__ == "__main__":

@@ -310,6 +310,58 @@ class SharedBoard(unittest.TestCase):
             self.assertIn(want, now["note"])
             self.assertEqual(self.web("state", token=self.s1)[0], 503)
 
+    def test_trash_and_log(self):
+        mate = self.join(1, "번개")
+        c = self.state(self.s1)["cards"][0]
+        self.ok("save", dict(id=c["id"], fields=dict(who="번개"), base=dict(who="")), self.s1)
+        self.ok("del", dict(id=c["id"]), mate)
+        for token in (self.s1, mate):
+            self.assertFalse({"trash", "log", "backup"} & set(self.state(token)))
+            self.no(403, "purge", {}, token)
+        self.no(403, "restore", dict(id=c["id"]), self.s1)  # 남이 지운 카드는 교사만 되살린다.
+        self.ok("restore", dict(id=c["id"]), mate)
+        self.ok("del", dict(id=c["id"]), mate)
+        now = self.state(self.t)
+        self.assertEqual([(x["id"], x["by"]) for x in now["trash"]], [(c["id"], "번개")])
+        self.assertEqual([(x["who"], x["what"]) for x in now["log"] if x["id"] == c["id"]][-2:], [("번개", "카드를 지움"), ("구름", "담당을 미정에서 번개(으)로 바꿈")])
+        self.ok("restore", dict(id=c["id"]), self.t)
+        self.assertNotIn("del", self.card(self.s1, c["id"]))
+        self.ok("del", dict(id=c["id"]), self.t)
+        self.ok("purge", {}, self.t)
+        self.assertEqual(self.state(self.t)["trash"], [])
+        self.no(404, "restore", dict(id=c["id"]), self.t)
+
+    def test_backup_and_bring_back(self):
+        board, folder = self.server.RequestHandlerClass.board, Path(self.dir.name)
+        for day in range(1, 10):
+            (folder / "backup" / f"board-2020-01-0{day}.sqlite").write_bytes(b"old")
+        board.backup()
+        saved = sorted((folder / "backup").glob("board-*.sqlite"))
+        self.assertEqual(len(saved), app.KEEP)
+        self.assertTrue(self.state(self.t)["backup"]["at"])
+        before = board.version
+        board.backup()  # 바뀐 것이 없으면 다시 쓰지 않는다.
+        self.assertEqual(board.version, before)
+        self.ok("add", dict(t="백업 뒤에 만든 카드"), self.s1)
+        self.stop()
+        (folder / "restore.sqlite").write_bytes(b"not a database")
+        with self.assertRaises(sqlite3.Error):
+            app.Board(folder)
+        (folder / "restore.sqlite").write_bytes(saved[-1].read_bytes())
+        self.start()
+        self.assertEqual(len(self.state(self.s1)["cards"]), 5)
+        self.assertFalse((folder / "restore.sqlite").exists())
+        db = sqlite3.connect(folder / "backup" / "before-restore.sqlite")
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM cards").fetchone()[0], 16)
+        db.close()
+        self.ok("clear", {}, self.t)
+        self.assertEqual(list((folder / "backup").iterdir()), [])
+        self.assertNotIn("구름".encode(), b"".join(p.read_bytes() for p in folder.glob("board.sqlite*")))
+
+    def test_temp_folder_is_noticed(self):
+        self.assertTrue(app.in_temp(Path(self.dir.name).resolve()))
+        self.assertFalse(app.in_temp(Path.home()))
+
     def test_online_closes_by_itself(self):
         online = self.server.RequestHandlerClass.board.online
         self.ok("url", dict(url="https://board.example.com"), self.t)
