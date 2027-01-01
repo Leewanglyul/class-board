@@ -103,3 +103,5 @@ div.addr .row{margin-top:6px}.qr{justify-items:center;text-align:center}.qr>.row
 .rvbar{background:var(--sun);color:#141a35;border-radius:12px;padding:8px 14px}.rvbar span{flex:1}
 .shot{width:100%;max-height:60dvh;object-fit:contain;border-radius:8px;background:var(--lane)}
 @media(max-width:600px){.need{grid-template-columns:minmax(0,1fr) auto}.need>div{grid-column:1/-1;grid-row:2}}
+.wrap{margin-bottom:28px}.wrap h2{margin:0}.wrap .fb{margin-top:10px}.wrap ul{margin-top:10px}.ref{white-space:pre-wrap;overflow-wrap:anywhere}
+.file>div:first-child{flex:1 1 220px}

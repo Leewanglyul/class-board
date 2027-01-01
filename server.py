@@ -6,6 +6,7 @@ import argparse
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import re
 import secrets
@@ -19,11 +20,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from collections import OrderedDict
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
+from xml.sax.saxutils import escape
 
 FROZEN = getattr(sys, "frozen", False)  # PyInstaller로 묶은 exe인지
 # exe일 때 화면 파일은 exe 안에서 읽고, 수업 자료는 exe 옆의 data 폴더에 둔다.
@@ -45,6 +48,8 @@ MAX_STUDENTS = 500
 MAX_LOG = 500
 MAX_PHRASES = 20
 PHRASES = ["근거를 한 가지 더 적어 주세요.", "사진이나 그림을 함께 올려 주세요.", "핵심을 한 문장으로 정리해 주세요.", "설명이 구체적이라 이해하기 쉬워요."]
+MAX_HIST = 60  # 카드마다 남기는 검토와 피드백 이력 수
+MAX_NOTES = 100  # 학생마다 남기는 성찰 수(하루에 하나)
 MAX_WAIT = 25  # 바뀐 것이 없을 때 답을 미루는 가장 긴 시간(초)
 MAX_WAITERS = 400
 KEEP = 7  # 남겨 두는 자동 백업 수
@@ -126,6 +131,7 @@ def load_card(raw):
     """카드를 읽는다. st: 0 할 일, 1 작업 중, 2 검토 요청, 3 검토 결과. res: "", ok 통과, redo 보완 필요."""
     card = json.loads(raw)
     card.setdefault("files", [])
+    card.setdefault("hist", [])  # 검토와 피드백 이력. 내보낼 때만 쓰고 화면에는 보내지 않는다.
     for key in ("stuck_at", "asked_at", "again_at", "req_at", "helped_at"):  # 기다리기 시작한 시각. 0이면 모름
         card.setdefault(key, 0)
     card.setdefault("again", "")  # 통과한 뒤 학생이 보낸 수정 요청의 이유
@@ -151,6 +157,39 @@ def check_due(value):
             date.fromisoformat(value)
         except ValueError:
             raise Refuse(400, "마감일이 올바르지 않아요.") from None
+
+
+def sheet_file(sheets):
+    """엑셀 파일(.xlsx)을 만든다. sheets: [(이름, 열 너비, 줄 목록)]. 첫 줄은 제목 줄이다.
+
+    글은 모두 글자로만 넣으므로 =로 시작하는 글도 수식으로 실행되지 않는다.
+    """
+    def cell(value, style):
+        if isinstance(value, int):
+            return f'<c s="{style}"><v>{value}</v></c>'
+        value = re.sub(r"[^\t\n\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", value)[:32000]
+        return f'<c s="{style}" t="inlineStr"><is><t xml:space="preserve">{escape(value)}</t></is></c>'
+
+    main, rel = "http://schemas.openxmlformats.org/spreadsheetml/2006/main", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    top, package = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', "http://schemas.openxmlformats.org/package/2006/"
+    kind = "application/vnd.openxmlformats-officedocument.spreadsheetml."
+    order = range(1, len(sheets) + 1)
+    out = {
+        "[Content_Types].xml": f'<Types xmlns="{package}content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="{kind}sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="{kind}styles+xml"/>' + "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="{kind}worksheet+xml"/>' for i in order) + "</Types>",
+        "_rels/.rels": f'<Relationships xmlns="{package}relationships"><Relationship Id="rId1" Type="{rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml": f'<workbook xmlns="{main}" xmlns:r="{rel}"><sheets>' + "".join(f'<sheet name="{escape(s[0])}" sheetId="{i}" r:id="rId{i}"/>' for i, s in zip(order, sheets)) + "</sheets></workbook>",
+        "xl/_rels/workbook.xml.rels": f'<Relationships xmlns="{package}relationships">' + "".join(f'<Relationship Id="rId{i}" Type="{rel}/worksheet" Target="worksheets/sheet{i}.xml"/>' for i in order) + f'<Relationship Id="rId{len(sheets) + 1}" Type="{rel}/styles" Target="styles.xml"/></Relationships>',
+        "xl/styles.xml": f'<styleSheet xmlns="{main}"><fonts count="2"><font><sz val="11"/><name val="맑은 고딕"/></font><font><b/><sz val="11"/><name val="맑은 고딕"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE8ECFF"/></patternFill></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="2"><xf fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf></cellXfs></styleSheet>',
+    }
+    for i, (_, widths, rows) in zip(order, sheets):
+        cols = "".join(f'<col min="{n}" max="{n}" width="{w}" customWidth="1"/>' for n, w in enumerate(widths, 1))
+        body = "".join("<row>" + "".join(cell(v, int(n == 0)) for v in row) + "</row>" for n, row in enumerate(rows))
+        out[f"xl/worksheets/sheet{i}.xml"] = f'<worksheet xmlns="{main}"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>{cols}</cols><sheetData>{body}</sheetData><autoFilter ref="A1:{chr(64 + len(widths))}{len(rows)}"/></worksheet>'
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in out.items():
+            z.writestr(name, top + data)
+    return raw.getvalue()
 
 
 class Online:
@@ -328,13 +367,15 @@ class Board:
             "CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY AUTOINCREMENT, g INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, role TEXT NOT NULL, g INTEGER NOT NULL, nick TEXT NOT NULL);"
             # pin이 비어 있으면 다음에 들어올 때 새 개인 번호를 정한다. fb는 본인과 교사만 본다.
-            "CREATE TABLE IF NOT EXISTS students(id INTEGER PRIMARY KEY AUTOINCREMENT, g INTEGER NOT NULL, nick TEXT NOT NULL, pin TEXT NOT NULL, fb TEXT NOT NULL DEFAULT '[]', UNIQUE(g,nick));"
+            "CREATE TABLE IF NOT EXISTS students(id INTEGER PRIMARY KEY AUTOINCREMENT, g INTEGER NOT NULL, nick TEXT NOT NULL, pin TEXT NOT NULL, fb TEXT NOT NULL DEFAULT '[]', notes TEXT NOT NULL DEFAULT '[]', UNIQUE(g,nick));"
             "CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, g INTEGER NOT NULL, cid INTEGER NOT NULL, t TEXT NOT NULL, who TEXT NOT NULL, what TEXT NOT NULL);"
         )
         if "sid" not in [c[1] for c in self.db.execute("PRAGMA table_info(sessions)")]:
             # v0.2.0까지는 개인 번호가 없었으므로 학생은 한 번 다시 들어와야 한다.
             self.db.execute("ALTER TABLE sessions ADD COLUMN sid INTEGER NOT NULL DEFAULT 0")
             self.db.execute("DELETE FROM sessions WHERE role='student'")
+        if "notes" not in [c[1] for c in self.db.execute("PRAGMA table_info(students)")]:
+            self.db.execute("ALTER TABLE students ADD COLUMN notes TEXT NOT NULL DEFAULT '[]'")  # v0.6.0까지는 성찰이 없었다.
         # 서버를 다시 켜도 화면이 옛 번호와 헷갈리지 않도록 시각에서 시작한다.
         self.version = int(time.time() * 1000)
         self.fails = {}
@@ -517,6 +558,7 @@ class Board:
         cards = []
         for cid, g, body in rows:
             card = dict(load_card(body), id=cid, g=g)
+            del card["hist"]
             if not teacher:
                 card["req"] = bool(card["req"])  # 승인 전 초안은 학생에게 보내지 않는다.
             cards.append(card)
@@ -524,18 +566,75 @@ class Board:
         for g, nick in self.db.execute("SELECT g,nick FROM students ORDER BY g,nick"):
             if teacher or g == who["g"]:
                 members.setdefault(g, []).append(nick)
-        out = dict(v=self.version, role=who["role"], g=who["g"], nick=who["nick"], title=self.meta("title"), groups=self.meta("groups"), today=date.today().isoformat(), cards=cards, members=members)
+        out = dict(v=self.version, role=who["role"], g=who["g"], nick=who["nick"], title=self.meta("title"), groups=self.meta("groups"), today=date.today().isoformat(), cards=cards, members=members, wrap=self.wrap()["on"])
         if teacher:
             out.update(code=self.meta("code"), urls=self.urls, online=self.online.state(self.meta("url", "")))
-            out["students"] = [dict(id=i, g=g, nick=n, fb=json.loads(fb), pin=bool(pin)) for i, g, n, fb, pin in self.db.execute("SELECT id,g,nick,fb,pin FROM students ORDER BY g,nick")]
+            out["students"] = [dict(id=i, g=g, nick=n, fb=json.loads(fb), pin=bool(pin), notes=json.loads(notes)) for i, g, n, fb, pin, notes in self.db.execute("SELECT id,g,nick,fb,pin,notes FROM students ORDER BY g,nick")]
             out["trash"] = [dict(id=i, g=g, t=c["t"], files=len(c["files"]), **c.get("del", dict(by="", at=""))) for i, g, c in ((i, g, load_card(raw)) for i, g, raw in self.db.execute("SELECT id,g,body FROM cards WHERE gone=1 ORDER BY id DESC"))]
             out["log"] = [dict(at=at, g=g, id=cid, t=t, who=w, what=what) for at, g, cid, t, w, what in self.db.execute("SELECT at,g,cid,t,who,what FROM log ORDER BY id DESC LIMIT 200")]
             out["act"], out["phrases"] = self.meta("act", {}), self.meta("phrases", PHRASES)
             out["backup"] = dict(at=self.saved_at, error=self.saved_error, temp=self.temp)
         else:
-            row = self.db.execute("SELECT fb FROM students WHERE id=?", (who["sid"],)).fetchone()
-            out["fb"] = json.loads(row[0]) if row else []
+            row = self.db.execute("SELECT fb,notes FROM students WHERE id=?", (who["sid"],)).fetchone()
+            out["fb"], out["notes"] = (json.loads(row[0]), json.loads(row[1])) if row else ([], [])
         return out
+
+    # ---- 수업 마무리와 기록 ----
+    def wrap(self):
+        """오늘 수업 마무리를 열었는지(today)와 지금도 열려 있는지(on). 날이 바뀌면 저절로 닫힌다."""
+        w = self.meta("wrap", {})
+        today = w.get("d") == date.today().isoformat()
+        return dict(today=today, on=today and w["on"])
+
+    def reflect(self, body, who):
+        if who["role"] != "student":
+            raise Refuse(403, "성찰은 학생만 적을 수 있어요.")
+        if not self.wrap()["today"]:  # 선생님이 닫은 뒤에도 쓰던 글은 그날 안에 보낼 수 있다.
+            raise Refuse(409, "지금은 수업 마무리 시간이 아니에요.")
+        note = dict(d=date.today().isoformat(), did=text(body, "did", 300, True), hard=text(body, "hard", 300), next=text(body, "next", 300))
+        row = self.db.execute("SELECT notes FROM students WHERE id=?", (who["sid"],)).fetchone()
+        if not row:
+            raise Refuse(401, "다시 들어와 주세요.")
+        notes = [n for n in json.loads(row[0]) if n["d"] != note["d"]] + [note]
+        self.db.execute("UPDATE students SET notes=? WHERE id=?", (json.dumps(notes[-MAX_NOTES:], ensure_ascii=False), who["sid"]))
+
+    def export(self, who, sid=0):
+        """학생별 기록을 엑셀 파일로 만든다. sid가 있으면 그 학생의 것만 담는다."""
+        if who["role"] != "teacher":
+            raise Refuse(403, "선생님만 할 수 있어요.")
+        students = [(g, n, json.loads(fb), json.loads(notes)) for i, g, n, fb, notes in self.db.execute("SELECT id,g,nick,fb,notes FROM students ORDER BY g,nick") if sid in (0, i)]
+        if sid and not students:
+            raise Refuse(404, "학생이 없어요. 이미 내보냈을 수 있어요.")
+        only = {(g, n) for g, n, _, _ in students} if sid else None
+        keep = lambda g, n: only is None or (g, n) in only
+        cards = [(g, load_card(raw)) for g, raw in self.db.execute("SELECT g,body FROM cards WHERE gone=0 ORDER BY g,id")]
+        today, done = date.today().isoformat(), lambda c: c["st"] == 3 and c["res"] == "ok"
+        redos = lambda c, n=None: sum(h["w"] == "보완 필요" and n in (None, h["who"]) for h in c["hist"])
+        total, tasks, story = [], [], []
+        for g, nick, fb, notes in students:
+            own = [c for cg, c in cards if cg == g and c["who"] == nick]
+            total.append([f"{g}모둠", nick, len(own), sum(map(done, own)), sum(c["st"] == 2 for c in own), sum(not done(c) and c["res"] == "redo" for c in own),
+                          sum(bool(c["stuck"]) and not done(c) for c in own), sum(not done(c) and bool(c["due"]) and c["due"] < today for c in own),
+                          sum(redos(c, nick) for cg, c in cards if cg == g), sum(f["by"] == nick for cg, c in cards if cg == g for f in c["files"]), len(fb), len(notes)])
+            story += [[f"{g}모둠", nick, f["d"], "개인 피드백", "", f["t"]] for f in fb]
+        for g, c in cards:
+            if keep(g, c["who"]):
+                result = "통과" if done(c) else "보완 필요" if c["st"] == 3 else "보완하는 중" if c["res"] == "redo" else ""
+                tasks.append([f"{g}모둠", c["who"] or "담당 미정", c["t"], STAGES[c["st"]], result, c["due"], redos(c), c["stuck"], c["link"], "\n".join(f["name"] for f in c["files"])])
+            known = sum(bool(h["t"]) for h in c["hist"])
+            old = [dict(at="", who=c["who"], w="피드백", t=t) for t in c["fb"][:max(len(c["fb"]) - known, 0)]]  # 이력을 남기기 전의 피드백
+            story += [[f"{g}모둠", h["who"] or "담당 미정", h["at"], h["w"], c["t"], h["t"]] for h in old + c["hist"] if keep(g, h["who"])]
+        story.sort(key=lambda r: (int(r[0][:-2]), r[1], r[2]))
+        return sheet_file([
+            ("학생별 요약", (9, 14, 10, 8, 10, 10, 8, 10, 10, 10, 12, 10), [["모둠", "학생", "맡은 과제", "통과", "검토 중", "보완 중", "막힘", "마감 지남", "보완 횟수", "올린 파일", "개인 피드백", "성찰"]] + total),
+            ("과제", (9, 14, 30, 12, 12, 13, 10, 30, 36, 30), [["모둠", "담당", "과제", "단계", "결과", "마감일", "보완 횟수", "막힌 점", "결과물 링크", "올린 파일"]] + tasks),
+            ("피드백과 보완 과정", (9, 14, 18, 16, 30, 60), [["모둠", "학생", "날짜", "구분", "과제", "내용"]] + story),
+            ("수업 성찰", (9, 14, 13, 40, 40, 40), [["모둠", "학생", "날짜", "오늘 한 일", "어려웠던 점", "다음에 할 일"]] + [[f"{g}모둠", n, x["d"], x["did"], x["hard"], x["next"]] for g, n, _, notes in students for x in notes]),
+            ("안내", (100,), [["읽어 주세요"], [f"수업: {self.meta('title')}"], [f"내보낸 때: {time.strftime('%Y-%m-%d %H:%M')}"],
+                             ["카드의 담당으로 정한 과제만 셉니다. 같은 모둠 학생끼리 담당과 내용을 바꿀 수 있으니 평가의 근거가 아니라 참고 자료로만 쓰세요."],
+                             ["보완 횟수와 날짜는 v0.7.0부터 기록합니다. 그 전의 피드백은 날짜가 비어 있고, 그 전의 보완은 횟수에 들어가지 않습니다."],
+                             ["휴지통에 있는 카드와 내보낸 학생의 개인 피드백, 성찰은 들어 있지 않습니다."]]),
+        ])
 
     # ---- 들어가기 ----
     def enter(self, action, body, ip, local):
@@ -624,14 +723,18 @@ class Board:
         now = int(time.time())
         if not teacher:
             self.touch(who["g"])
+        if action == "reflect":
+            return self.reflect(body, who)
         if action == "add":
             g = number(body, "g", 1, self.meta("groups")) if teacher else who["g"]
             title = text(body, "t", 60, True)
             return self.log(me, "카드를 추가함", self.add_card(g, title, who["nick"]), g, title)
-        if action in ("all", "code", "clear", "req", "drop", "fb", "review", "reopen", "sfb", "unsfb", "pin", "kick", "online", "offline", "extend", "url", "purge", "phrase", "unphrase") and not teacher:
+        if action in ("all", "code", "clear", "req", "drop", "fb", "review", "reopen", "sfb", "unsfb", "pin", "kick", "online", "offline", "extend", "url", "purge", "phrase", "unphrase", "wrap") and not teacher:
             raise Refuse(403, "선생님만 할 수 있어요.")
         if action in ("sfb", "unsfb", "pin", "kick"):
             return self.act_student(action, body)
+        if action == "wrap":
+            return self.set_meta("wrap", dict(d=date.today().isoformat(), on=body.get("on") is True))
         if action == "online":
             return self.online.open(number(body, "hours", 1, 8), self.meta("url", ""))
         if action == "extend":
@@ -666,6 +769,7 @@ class Board:
                 self.db.execute("DELETE FROM students")
                 self.db.execute("DELETE FROM log")
                 self.set_meta("act", {})
+                self.set_meta("wrap", {})
             self.db.execute("DELETE FROM sessions WHERE role='student'")
             return self.new_code()
 
@@ -686,6 +790,9 @@ class Board:
             self.db.execute("UPDATE cards SET gone=?, body=? WHERE id=?", (int(action == "del"), json.dumps(card, ensure_ascii=False), cid))
             return self.log(me, "카드를 지움" if action == "del" else "카드를 되살림", cid, row[0], card["t"])
         what = ""
+
+        def keep(w, t=""):
+            card["hist"] = (card["hist"] + [dict(at=time.strftime("%Y-%m-%d %H:%M"), who=card["who"], w=w, t=t)])[-MAX_HIST:]
         if action == "move":
             to = number(body, "st", 0, 3)
             if to == 3:
@@ -695,6 +802,8 @@ class Board:
             what = f"{STAGES[card['st']]}에서 {STAGES[to]}(으)로 옮김"
             card["st"] = to
             card["asked_at"] = now if to == 2 else 0
+            if to == 2 and not teacher:
+                keep("다시 검토 요청" if card["res"] == "redo" else "검토 요청")
             card["again"] = ""
             if card["res"] == "ok":
                 card["res"] = ""  # 교사가 통과를 거둔 경우. 보완 필요는 다시 검토받을 때까지 남긴다.
@@ -707,6 +816,7 @@ class Board:
             if res == "redo" and not note:
                 raise Refuse(400, "무엇을 보완하면 되는지 피드백에 적어 주세요.")
             card["st"], card["res"], card["again"], card["asked_at"] = 3, res, "", 0
+            keep("통과" if res == "ok" else "보완 필요", note)
             what = "통과로 정함" if res == "ok" else "보완 필요로 정함"
             if note:
                 card["fb"] = (card["fb"] + [note])[-30:]
@@ -728,6 +838,7 @@ class Board:
             what = "수정을 허락함" if body.get("ok") is True else "통과를 유지함"
             if body.get("ok") is True:
                 card["st"], card["res"] = 1, ""
+                keep("통과 후 수정 허락")
         elif action == "save":
             fields, base = body.get("fields"), body.get("base")
             if not isinstance(fields, dict) or not isinstance(base, dict):
@@ -766,7 +877,9 @@ class Board:
         elif action == "drop":
             card["req"] = ""
         elif action == "fb":
-            card["fb"] = (card["fb"] + [text(body, "text", 500, True)])[-30:]
+            note = text(body, "text", 500, True)
+            card["fb"] = (card["fb"] + [note])[-30:]
+            keep("피드백", note)
             if card["stuck"]:
                 card["helped_at"] = now
         else:
@@ -918,6 +1031,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.check_open()
                     return self.who()
                 return self.reply(200, self.board.look(who, query.get("h", [""])[0], int(wait) if re.fullmatch(r"[0-9]{1,3}", wait) else 0))
+            if url.path == "/api/export":
+                sid = (parse_qs(url.query).get("sid") or ["0"])[0]
+                with self.board.lock:
+                    raw = self.board.export(self.who(), int(sid) if re.fullmatch(r"[0-9]{1,15}", sid) else -1)
+                return self.reply(200, raw, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
             if url.path == "/api/file":
                 return self.download((parse_qs(url.query).get("id") or [""])[0])
             raise Refuse(404, "없는 주소예요.")

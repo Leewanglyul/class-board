@@ -69,9 +69,31 @@ function door(){
   <label>별명 <input id="j-nick" maxlength="10" autocomplete="off" required></label>
   <label>개인 번호 (숫자 4자리) <input id="j-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required></label><p class="meta">처음이면 새로 정하고 기억해 주세요. 다음에 같은 별명으로 들어올 때 필요해요. 생일이나 휴대폰 번호는 쓰지 마세요.</p>${error()}<button class="pri">들어가기</button>${info.online?'':'<p><a href="#teacher">선생님 화면 열기</a></p>'}</form></main>`;
 }
+/* ---- 수업 마무리 성찰 ---- */
+const Q=[['did','오늘 한 일'],['hard','어려웠던 점'],['next','다음에 할 일']];
+const noteText=n=>Q.filter(q=>n[q[0]]).map(q=>`<p class="ref"><b>${q[1]}</b> ${esc(n[q[0]])}</p>`).join('');
+function reflectBox(){
+  const n=S.notes.find(x=>x.d===S.today), draft=Object.keys(U.d).some(k=>k.startsWith('m-')&&U.d[k].trim()), old=S.notes.filter(x=>!S.wrap||x.d!==S.today).reverse();
+  const form=S.wrap||draft?`<section class="box wrap"><h2>오늘 수업 돌아보기</h2><p class="meta">짧게 적어도 괜찮아요. 나와 선생님만 볼 수 있어요.</p>${!S.wrap?'<p><b>선생님이 마무리를 끝냈지만, 쓰던 글은 지금 보낼 수 있어요.</b></p>':''}
+  <form data-f="reflect" class="fb">${Q.map(([k,t],i)=>`<label>${t}${i?'':' (꼭 적어 주세요)'} <textarea id="m-${k}" rows="2" maxlength="300" ${i?'':'required'}>${esc(n?.[k])}</textarea></label>`).join('')}${error('reflect')}<div class="row"><button class="pri">${n?'고친 글 보내기':'선생님에게 보내기'}</button>${n?'<span class="tag ok">보냈어요. 오늘은 고칠 수 있어요.</span>':''}</div></form></section>`:'';
+  return form+(old.length?`<details ${op('h-m')}><summary id="s-m">내가 쓴 성찰 ${old.length}개</summary><ul>${old.map(x=>`<li class="card"><p class="meta">${date(x.d)}</p>${noteText(x)}</li>`).join('')}</ul></details>`:'');
+}
+const notesOn=d=>S.students.flatMap(s=>s.notes.filter(n=>n.d===d).map(n=>[s,n]));
+const noteList=d=>`<ul>${notesOn(d).map(([s,n])=>`<li class="card file"><div><b>${s.g}모둠 ${esc(s.nick)}</b>${noteText(n)}</div><button data-a="stu" data-i="${s.id}" aria-label="${esc(s.nick)} 자세히 보고 피드백 쓰기">피드백 쓰기</button></li>`).join('')}</ul>`;
+function wrapBox(){
+  const a=notesOn(S.today), miss=S.students.filter(s=>!a.some(x=>x[0]===s));
+  return `<section class="box wrap"><div class="row sp"><h2>수업 마무리 중: ${S.students.length}명 가운데 ${a.length}명이 적었어요</h2><button id="b-w0" data-a="wrap" data-i="0">마무리 끝내기</button></div>
+  ${miss.length?`<p class="meta">아직 적지 않은 학생: ${miss.map(s=>`${s.g}모둠 ${esc(s.nick)}`).join(', ')}. 오늘 오지 않은 학생도 들어 있을 수 있어요.</p>`:''}${a.length?noteList(S.today):''}</section>`;
+}
+function recordBox(){
+  const days=[...new Set(S.students.flatMap(s=>s.notes.map(n=>n.d)))].filter(d=>!S.wrap||d!==S.today).sort().reverse();
+  return `<section><h2>수업 마무리와 기록</h2>${S.wrap?'':'<p>수업이 끝날 때 누르면 학생 화면에 오늘 한 일, 어려웠던 점, 다음에 할 일을 적는 칸이 나타납니다.</p><div><button id="b-w1" class="pri" data-a="wrap" data-i="1">수업 마무리 시작하기</button></div>'}
+  ${days.map(d=>`<details ${op('w-'+d)}><summary id="ws-${d}">${date(d)} 성찰 ${notesOn(d).length}개</summary>${noteList(d)}</details>`).join('')}
+  <h3>학생별 기록 내보내기</h3><p class="meta">과제, 피드백과 보완 과정, 성찰을 엑셀 파일로 저장합니다. 학생의 글이 들어 있으니 선생님만 보는 곳에 두세요.</p><div><button id="b-ex" data-a="save" data-i="0">모든 학생 기록 내보내기</button></div></section>`;
+}
 function student(){
   const m=mine(S);
-  return head(S.title,`${S.g}모둠, ${esc(S.nick)}<br>${m.length?`내가 맡은 과제 ${m.length}개 중 ${m.filter(pass).length}개 통과`:'아직 맡은 과제가 없어요. 카드에서 내가 맡기를 눌러 보세요.'}`,prog(S.g))+`<main class="in">${S.fb.length?`<section class="box mail"><h2>나에게 온 피드백</h2><p class="meta">나와 선생님만 볼 수 있어요.</p><ul>${S.fb.slice().reverse().map(f=>`<li class="card">${esc(f.t)}<p class="meta">${date(f.d)}</p></li>`).join('')}</ul></section>`:''}<div class="row sp">${adder()}<div class="row">${back()}<button id="b-leave" data-a="leave">수업 나가기</button></div></div>${lanes(S.g)}</main>`;
+  return head(S.title,`${S.g}모둠, ${esc(S.nick)}<br>${m.length?`내가 맡은 과제 ${m.length}개 중 ${m.filter(pass).length}개 통과`:'아직 맡은 과제가 없어요. 카드에서 내가 맡기를 눌러 보세요.'}`,prog(S.g))+`<main class="in">${reflectBox()}${S.fb.length?`<section class="box mail"><h2>나에게 온 피드백</h2><p class="meta">나와 선생님만 볼 수 있어요.</p><ul>${S.fb.slice().reverse().map(f=>`<li class="card">${esc(f.t)}<p class="meta">${date(f.d)}</p></li>`).join('')}</ul></section>`:''}<div class="row sp">${adder()}<div class="row">${back()}<button id="b-leave" data-a="leave">수업 나가기</button></div></div>${lanes(S.g)}</main>`;
 }
 const CHECK={'':'인터넷에서 들어와지는지 확인하고 있어요.',good:'인터넷 주소로 들어와지는 것을 확인했어요.',slow:'들어와지지만 연결이 느려요. 큰 파일은 나중에 올리게 해 주세요.',bad:'인터넷 주소로 들어와지지 않아요. Tunnel이 켜져 있는지, 네트워크가 막지 않는지 확인해 주세요. 계속 다시 확인하고 있어요.',wrong:'이 주소가 다른 곳으로 연결돼요. 고정 주소와 Cloudflare 설정을 확인해 주세요.'};
 function onlineBox(){
@@ -89,10 +111,12 @@ function teach(){
   ${S.backup.temp?'<p class="warn" role="alert">압축 파일 안에서 바로 실행하고 있어 수업 자료가 사라질 수 있어요. 보드를 끄고 data 폴더를 안전한 곳에 복사한 뒤, 압축을 모두 푼 폴더에서 다시 켜 주세요.</p>':''}${S.backup.error?'<p class="warn" role="alert">자동 백업을 하지 못했어요. 저장 공간이 남아 있는지 확인해 주세요.</p>':''}
   <div class="addr">학생 접속 주소: ${S.urls.length?S.urls.map(u=>`<span class="row"><b>${esc(u)}</b><button data-a="qr" data-i="${esc(u)}">QR 코드 크게 보기</button></span>`).join(''):'이 컴퓨터에서만 열려 있어요.'}</div>
   ${S.online.open?onlineBox():''}
+  ${S.wrap?wrapBox():''}
   ${queue()}
   <section><div class="row sp"><div class="row"><h2>진행 상황</h2><button id="b-g" data-a="by" data-i="group" aria-pressed="${U.by==='group'}">모둠별</button><button id="b-s" data-a="by" data-i="student" aria-pressed="${U.by==='student'}">학생별</button></div><div class="row">${back()}<button id="b-leave" data-a="leave">로그아웃</button></div></div>
   <div class="row key">${K.map(k=>`<span><i class="${k[0]}"></i>${k[1]}</span>`).join('')}</div>
   ${U.by==='student'?roster():groups(S.groups).map(g=>{const k=of(g).filter(c=>c.stuck&&!pass(c)).length;return `<div class="grp"><b>${g}모둠</b>${bar(g)}<span class="meta">통과 ${of(g).filter(pass).length}/${of(g).length}, 학생 ${(S.members[g]||[]).length}명${k?`, <span class="late">막힘 ${k}</span>`:''}</span><button data-a="look" data-i="${g}" aria-label="${g}모둠 보드 보기">보드 보기</button></div>`}).join('')}</section>
+  ${recordBox()}
   ${S.online.open?'':onlineBox()}
   <section><h2>모든 모둠에 과제 추가</h2><form class="row add" data-f="all"><input id="t-all" aria-label="모든 모둠에 줄 과제 이름" placeholder="예: 활동 소감 쓰기" maxlength="60" autocomplete="off" required><button class="pri">${S.groups}개 모둠에 추가</button></form></section>
   <section><h2>휴지통과 변경 기록</h2><details ${op('h-t')}><summary id="s-t">휴지통 ${S.trash.length}개</summary>${S.trash.length?`<p class="meta">지운 카드는 선생님이 휴지통을 비울 때까지 첨부 파일과 함께 남아 있습니다.</p><ul>${S.trash.map(c=>`<li class="card file"><span>${esc(c.t)}<br><span class="meta">${c.g}모둠${c.by?`, ${esc(c.by)}이(가) ${when(c.at)}에 지움`:''}${c.files?`, 첨부 파일 ${c.files}개`:''}</span></span><button data-a="untrash" data-i="${c.id}" aria-label="${esc(c.t)} 되살리기">되살리기</button></li>`).join('')}</ul><div class="row">${U.sure==='t'?'<button id="b-purge2" class="bad" data-a="purge">지운 카드와 파일을 완전히 지우기 (되돌릴 수 없음)</button><button data-a="unsure" data-i="t">취소</button>':'<button id="b-purge" data-a="sure" data-i="t">휴지통 비우기</button>'}</div>`:'<p class="empty">지운 카드가 없어요.</p>'}</details>
@@ -156,7 +180,8 @@ function person(s){
   ${files.length?`<section class="pane"><h3>올린 파일</h3><ul>${files.map(([c,f])=>`<li class="card">${esc(f.name)}<p class="meta">${esc(c.t)}</p></li>`).join('')}</ul></section>`:''}
   <section class="pane"><h3>개인 피드백</h3><p class="meta">이 학생과 선생님만 볼 수 있어요.</p>${s.fb.length?`<ul>${s.fb.map(f=>`<li class="card file"><span>${esc(f.t)}<br><span class="meta">${date(f.d)}</span></span><button data-a="unsfb" data-i="${f.id}">지우기</button></li>`).join('')}</ul>`:''}
   <form data-f="sfb" class="fb"><textarea id="p-t" maxlength="500" aria-label="개인 피드백 내용" placeholder="이 학생에게만 보낼 피드백" required></textarea>${phrases('p-t')}${error('sfb')}<div><button class="pri">개인 피드백 보내기</button></div></form></section>
-  <section class="pane"><h3>학생 관리</h3><p class="meta">개인 번호를 초기화하면 학생이 나가고, 같은 별명으로 다시 들어올 때 새 번호를 정합니다. 내보내면 개인 피드백도 지워집니다. 맡은 카드는 남습니다.</p><div class="row"><button data-a="pin" data-i="${s.id}">개인 번호 초기화</button>${U.sure?`<button class="bad" data-a="kick" data-i="${s.id}">내보내고 개인 피드백 지우기</button><button data-a="unsure" data-i="p">취소</button>`:`<button data-a="sure" data-i="p">학생 내보내기</button>`}</div></section></div>`;
+  <section class="pane"><h3>수업 성찰과 기록</h3>${s.notes.length?`<ul>${s.notes.slice().reverse().map(n=>`<li class="card"><p class="meta">${date(n.d)}</p>${noteText(n)}</li>`).join('')}</ul>`:'<p class="meta">아직 적은 성찰이 없어요.</p>'}<div><button data-a="save" data-i="${s.id}">이 학생 기록 내보내기</button></div></section>
+  <section class="pane"><h3>학생 관리</h3><p class="meta">개인 번호를 초기화하면 학생이 나가고, 같은 별명으로 다시 들어올 때 새 번호를 정합니다. 내보내면 개인 피드백과 성찰도 지워집니다. 맡은 카드는 남습니다.</p><div class="row"><button data-a="pin" data-i="${s.id}">개인 번호 초기화</button>${U.sure?`<button class="bad" data-a="kick" data-i="${s.id}">내보내고 개인 피드백과 성찰 지우기</button><button data-a="unsure" data-i="p">취소</button>`:`<button data-a="sure" data-i="p">학생 내보내기</button>`}</div></section></div>`;
 }
 function detail(c){
   const T=teacher(), lock=!T&&c.st>=2, dis=lock?'disabled':'';
@@ -261,17 +286,17 @@ async function upload(f){
   }catch(e){m=e.message}
   sending=false;say(m);await pull().catch(()=>{});draw();
 }
-async function grab(id){
-  const r=await fetch('/api/file?id='+id,{headers:{Authorization:'Bearer '+token}});
+async function grab(path){
+  const r=await fetch('/api/'+path,{headers:{Authorization:'Bearer '+token}});
   if(!r.ok)throw new Error((await r.json()).error);
   return r.blob();
 }
+function keepFile(b,name){const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000)}
 async function get(id){
   const f=card(U.open)?.files.find(x=>x.id===id);if(!f)return;
   say('파일을 내려받고 있어요.');
   try{
-    const b=await grab(id);
-    const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=f.name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);say('파일을 내려받았어요.');
+    keepFile(await grab('file?id='+id),f.name);say('파일을 내려받았어요.');
   }catch(e){say(e.message||'파일을 내려받지 못했어요.')}
 }
 async function enter(path,body){
@@ -297,7 +322,13 @@ const A={
   async see(id){
     if(U.img[id]){URL.revokeObjectURL(U.img[id]);delete U.img[id];return draw()}
     const f=card(U.open)?.files.find(x=>x.id===id);if(!f)return;
-    try{const b=await grab(id), k=f.name.split('.').pop().toLowerCase();U.img[id]=URL.createObjectURL(new Blob([b],{type:'image/'+(k==='jpg'?'jpeg':k)}));draw()}catch(e){say(e.message||'사진을 불러오지 못했어요.')}
+    try{const b=await grab('file?id='+id), k=f.name.split('.').pop().toLowerCase();U.img[id]=URL.createObjectURL(new Blob([b],{type:'image/'+(k==='jpg'?'jpeg':k)}));draw()}catch(e){say(e.message||'사진을 불러오지 못했어요.')}
+  },
+  wrap(i){return send('wrap',{on:i==='1'},()=>{if(i==='1')scrollTo(0,0);say(i==='1'?'학생 화면에 돌아보기 칸을 열었어요.':'수업 마무리를 끝냈어요. 쓰던 학생은 오늘 안에 보낼 수 있어요.')})},
+  async save(i){
+    const s=S.students.find(x=>x.id===+i), name=`${S.title} ${s?`${s.g}모둠 ${s.nick}`:'학생별'} 기록 ${S.today}.xlsx`.replace(/[\\/:*?"<>|]/g,'_');
+    say('기록을 만들고 있어요.');
+    try{keepFile(await grab('export?sid='+i),name);say('기록을 엑셀 파일로 내려받았어요.')}catch(e){say(e.message||'기록을 내보내지 못했어요.')}
   },
   close(){U.rv=null;shut();U.sure=false;draw()},
   by(i){U.by=i;draw()},
@@ -347,6 +378,7 @@ const F={
   online(){return send('online',{hours:+$('o-h').value},()=>{clear('o-');say('온라인 접속을 열었어요.')})},
   url(){return send('url',{url:$('o-u').value},()=>{clear('o-');say('주소를 저장했어요.')},'url')},
   sfb(){return send('sfb',{sid:U.stu,text:$('p-t').value},()=>{clear('p-');say('개인 피드백을 보냈어요.')},'sfb')},
+  reflect(){return send('reflect',{did:$('m-did').value,hard:$('m-hard').value,next:$('m-next').value},()=>{clear('m-');say('선생님에게 보냈어요. 수고했어요!')},'reflect')},
   again(){return send('again',{id:U.open,text:$('g-t').value},()=>{clear('g-');say('선생님에게 수정 요청을 보냈어요.')},'again')},
   fb(b){const res=b?.name;if(res)return send('review',{id:U.open,res,text:$('f-t').value},()=>{const m=res==='ok'?'통과로 정했어요.':'보완할 점을 학생에게 보냈어요.';if(U.rv){U.rv.add(U.open);A.next();if(U.rv)say(m)}else{shut();say(m)}},'fb');
     return send('fb',{id:U.open,text:$('f-t').value},()=>{clear('f-');say('피드백을 보냈어요.')})}

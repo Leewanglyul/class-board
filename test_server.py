@@ -1,5 +1,8 @@
 """임시 폴더와 임시 포트에서 서버를 시험한다. 실제 수업 자료는 건드리지 않는다."""
 import http.client
+import io
+import zipfile
+from xml.etree import ElementTree
 import gzip
 import json
 import sqlite3
@@ -530,6 +533,90 @@ class SharedBoard(unittest.TestCase):
         self.assertNotIn("출처를 적어 주세요.", self.state(self.t)["phrases"])
         self.ok("clear", {}, self.t)  # 문구는 교사의 것이라 수업 자료를 지워도 남긴다.
         self.assertEqual(len(self.state(self.t)["phrases"]), app.MAX_PHRASES - 1)
+
+    def book(self, token, sid=0, door=False):
+        """내보낸 엑셀 파일을 {시트 이름: 줄 목록}으로 읽는다."""
+        c = http.client.HTTPConnection("127.0.0.1", (self.server.door if door else self.server).server_address[1], timeout=20)
+        c.request("GET", f"/api/export?sid={sid}", headers={"Authorization": "Bearer " + token})
+        r = c.getresponse()
+        raw = r.read()
+        c.close()
+        if r.status != 200:
+            return r.status
+        n = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            names = [s.get("name") for s in ElementTree.fromstring(z.read("xl/workbook.xml")).iter(n + "sheet")]
+            self.assertNotIn(b"<f>", b"".join(z.read(x) for x in z.namelist()))
+            return {name: [["".join(c.itertext()) for c in row] for row in ElementTree.fromstring(z.read(f"xl/worksheets/sheet{i}.xml")).iter(n + "row")] for i, name in enumerate(names, 1)}
+
+    def test_reflection(self):
+        note = dict(did="지도를 그렸어요", hard="축척", next="색칠")
+        self.no(409, "reflect", note, self.s1)  # 선생님이 열기 전
+        self.no(403, "wrap", dict(on=True), self.s1)
+        self.ok("wrap", dict(on=True), self.t)
+        self.assertTrue(self.state(self.s1)["wrap"])
+        self.no(400, "reflect", dict(did=" ", hard="x"), self.s1)
+        self.no(403, "reflect", note, self.t)
+        self.ok("reflect", note, self.s1)
+        self.ok("reflect", dict(note, hard="기호"), self.s1)  # 같은 날에는 고쳐 쓴다.
+        mine = self.state(self.s1)["notes"]
+        self.assertEqual([(n["did"], n["hard"]) for n in mine], [("지도를 그렸어요", "기호")])
+        friend = self.join(1, "바람")
+        self.assertNotIn("기호", json.dumps(self.state(friend), ensure_ascii=False))  # 같은 모둠도 볼 수 없다.
+        self.ok("wrap", dict(on=False), self.t)
+        self.assertFalse(self.state(friend)["wrap"])
+        self.ok("reflect", note, friend)  # 닫은 뒤에도 쓰던 글은 보낼 수 있다.
+        board = self.server.RequestHandlerClass.board
+        board.change(lambda: board.set_meta("wrap", dict(d="2020-01-01", on=True)))
+        self.assertFalse(self.state(self.s1)["wrap"])  # 날이 바뀌면 저절로 닫힌다.
+        self.no(409, "reflect", note, self.s1)
+        self.ok("clear", {}, self.t)
+        self.assertEqual(self.state(self.t)["students"], [])
+
+    def test_export(self):
+        a, b = [c["id"] for c in self.state(self.s1)["cards"]][:2]
+        self.ok("save", dict(id=a, fields=dict(who="구름", t="=1+1 <표> & \"값\""), base=dict(who="", t=self.card(self.s1, a)["t"])), self.s1)
+        self.ok("move", {"id": a, "from": 0, "st": 2}, self.s1)
+        self.ok("review", dict(id=a, res="redo", text="근거를 더 적어 주세요"), self.t)
+        self.ok("move", {"id": a, "from": 3, "st": 1}, self.s1)
+        self.ok("move", {"id": a, "from": 1, "st": 2}, self.s1)
+        self.ok("review", dict(id=a, res="ok", text=""), self.t)
+        self.ok("fb", dict(id=b, text="모둠에게"), self.t)
+        for s in self.state(self.t)["students"]:
+            self.ok("sfb", dict(sid=s["id"], text=s["nick"] + "에게만"), self.t)
+        self.ok("wrap", dict(on=True), self.t)
+        self.ok("reflect", dict(did="구름의 글\x07", hard="", next=""), self.s1)
+        self.ok("reflect", dict(did="우산의 글", hard="", next=""), self.s2)
+        self.assertNotIn("hist", self.state(self.t)["cards"][0])
+        self.assertEqual(self.book(self.s1), 403)
+        self.assertEqual(self.book(""), 401)
+        self.ok("url", dict(url="https://board.example.com"), self.t)
+        self.ok("online", dict(hours=1), self.t)
+        self.assertEqual(self.book(self.t, door=True), 401)  # 온라인으로는 교사도 받을 수 없다.
+        x = self.book(self.t)
+        self.assertEqual(x["학생별 요약"][1], ["1모둠", "구름", "1", "1", "0", "0", "0", "0", "1", "0", "1", "1"])
+        self.assertEqual(x["과제"][1][2], "=1+1 <표> & \"값\"")
+        self.assertEqual(len(x["과제"]), 1 + len(self.state(self.t)["cards"]))
+        steps = [r[3] for r in x["피드백과 보완 과정"] if r[1] == "구름"]
+        self.assertEqual(steps, ["개인 피드백", "검토 요청", "보완 필요", "다시 검토 요청", "통과"])
+        self.assertEqual([r[1:2] + r[3:4] for r in x["수업 성찰"][1:]], [["구름", "구름의 글"], ["우산", "우산의 글"]])
+        sid = next(s["id"] for s in self.state(self.t)["students"] if s["nick"] == "구름")
+        one = json.dumps(self.book(self.t, sid), ensure_ascii=False)
+        self.assertIn("구름의 글", one)
+        for other in ("우산", "모둠에게", "담당 미정"):
+            self.assertNotIn(other, one)
+        self.assertEqual(self.book(self.t, 999), 404)
+
+    def test_export_old_feedback(self):
+        """이력을 남기기 전 버전의 피드백도 날짜 없이 한 번만 나온다."""
+        board, cid = self.server.RequestHandlerClass.board, self.state(self.s1)["cards"][0]["id"]
+        raw = json.loads(board.db.execute("SELECT body FROM cards WHERE id=?", (cid,)).fetchone()[0])
+        raw.pop("hist", None)
+        raw["fb"] = ["예전 피드백"]
+        board.change(lambda: board.db.execute("UPDATE cards SET body=? WHERE id=?", (json.dumps(raw), cid)))
+        self.ok("fb", dict(id=cid, text="새 피드백"), self.t)
+        rows = [(bool(r[2]), r[5]) for r in self.book(self.t)["피드백과 보완 과정"][1:]]
+        self.assertEqual(rows, [(False, "예전 피드백"), (True, "새 피드백")])
 
     def test_online_closes_by_itself(self):
         online = self.server.RequestHandlerClass.board.online
